@@ -1,0 +1,10 @@
+node_modules
+dist
+dist-ssr
+.venv
+__pycache__
+*.py[cod]
+.git
+.DS_Store
+logs
+public/generated

@@ -1,0 +1,16 @@
+[project]
+name = "form-cad"
+version = "0.1.0"
+description = "Provider-neutral, agent-driven CAD workbench"
+requires-python = ">=3.14,<3.15"
+dependencies = ["build123d==0.13.0"]
+
+[project.scripts]
+cad = "cad_cli.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["cad_cli"]
