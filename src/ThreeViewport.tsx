@@ -1,0 +1,601 @@
+import { useEffect, useRef } from 'react'
+import * as THREE from 'three'
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import { CSS2DObject, CSS2DRenderer } from 'three/addons/renderers/CSS2DRenderer.js'
+import { STLLoader } from 'three/addons/loaders/STLLoader.js'
+
+export type CameraView = 'iso' | 'top' | 'bottom' | 'front' | 'back' | 'left' | 'right'
+export type SelectionMode = 'body' | 'face'
+
+export interface GeometrySelection {
+  featureId: string
+  faceId: string | null
+}
+
+export interface ViewportContext extends GeometrySelection {
+  selections: GeometrySelection[]
+  x: number
+  y: number
+}
+
+export interface PreviewFeature {
+  id: string
+  name: string
+  kind: string
+  color: string
+  mesh: string
+}
+
+export interface FaceEdge {
+  id: string
+  index: number
+  length: number
+  curveType: string
+  points: number[][]
+}
+
+export interface PinnedDimension {
+  faceId: string
+  edgeId: string
+  targetLength: string
+}
+
+export interface PreviewFace {
+  id: string
+  featureId: string
+  index: number
+  name: string
+  surfaceType: string
+  color: string
+  area: number
+  edges?: FaceEdge[]
+  bounds: { min: number[]; max: number[]; size: number[] }
+  mesh: string
+}
+
+export interface ModelAppearance {
+  bodies: Record<string, string>
+  faces: Record<string, string>
+}
+
+interface ThreeViewportProps {
+  features: PreviewFeature[]
+  faces: PreviewFace[]
+  revision: string
+  appearance: ModelAppearance
+  selectedFeatureId: string | null
+  selectedFaceId: string | null
+  selectedItems: GeometrySelection[]
+  selectionMode: SelectionMode
+  cameraView: CameraView
+  showGrid: boolean
+  onSelect: (featureId: string | null, faceId: string | null, additive: boolean) => void
+  onContextMenu: (selection: ViewportContext, additive: boolean) => void
+  pinnedDimensions: PinnedDimension[]
+  onToggleDimension: (faceId: string, edgeId: string) => void
+}
+
+export function ThreeViewport({ features, faces, revision, selectedFeatureId, selectedFaceId, selectedItems, selectionMode, cameraView, showGrid, appearance, onSelect, onContextMenu, pinnedDimensions, onToggleDimension }: ThreeViewportProps) {
+  const dimensionGroupRef = useRef<THREE.Group | null>(null)
+  const onToggleDimensionRef = useRef(onToggleDimension)
+  useEffect(() => { onToggleDimensionRef.current = onToggleDimension }, [onToggleDimension])
+  const hostRef = useRef<HTMLDivElement>(null)
+  const onSelectRef = useRef(onSelect)
+  const onContextMenuRef = useRef(onContextMenu)
+  const selectionModeRef = useRef(selectionMode)
+  const selectedItemsRef = useRef(selectedItems)
+  const modelGroupRef = useRef<THREE.Group | null>(null)
+  const sceneRef = useRef<THREE.Scene | null>(null)
+  const outlineRef = useRef<THREE.Box3Helper[]>([])
+  const appearanceRef = useRef(appearance)
+  const useFaceMeshes = selectionMode === 'face' || selectedItems.some((item) => item.faceId)
+    || faces.some((face) => Boolean(appearance.faces[face.id]))
+  useEffect(() => { appearanceRef.current = appearance }, [appearance])
+  const cameraRef = useRef<THREE.PerspectiveCamera | null>(null)
+  const controlsRef = useRef<OrbitControls | null>(null)
+  const gridRef = useRef<THREE.GridHelper | null>(null)
+  const centerRef = useRef(new THREE.Vector3())
+  const distanceRef = useRef(100)
+  const viewRef = useRef<CameraView>(cameraView)
+  const cameraFitKeyRef = useRef('')
+  const pointerStartRef = useRef<{ x: number; y: number; button: number; pointerType: string } | null>(null)
+  const pointerDraggedRef = useRef(false)
+  const longPressTimerRef = useRef<number | null>(null)
+  const deferredContextTimerRef = useRef<number | null>(null)
+  const pendingLongPressRef = useRef<ViewportContext | null>(null)
+  const longPressTriggeredRef = useRef(false)
+  const suppressTouchContextMenuUntilRef = useRef(0)
+
+  useEffect(() => {
+    onSelectRef.current = onSelect
+  }, [onSelect])
+
+  useEffect(() => {
+    onContextMenuRef.current = onContextMenu
+  }, [onContextMenu])
+
+  useEffect(() => {
+    selectionModeRef.current = selectionMode
+  }, [selectionMode])
+
+  useEffect(() => {
+    selectedItemsRef.current = selectedItems
+  }, [selectedItems])
+
+  useEffect(() => {
+    const host = hostRef.current
+    if (!host) return
+
+    const scene = new THREE.Scene()
+    scene.background = new THREE.Color('#11191b')
+    sceneRef.current = scene
+    const camera = new THREE.PerspectiveCamera(36, 1, 0.1, 2000)
+    camera.up.set(0, 0, 1)
+    camera.position.set(115, -135, 95)
+    cameraRef.current = camera
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' })
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+    renderer.setSize(host.clientWidth, host.clientHeight, false)
+    renderer.outputColorSpace = THREE.SRGBColorSpace
+    renderer.toneMapping = THREE.ACESFilmicToneMapping
+    renderer.toneMappingExposure = 1.12
+    host.appendChild(renderer.domElement)
+    const labels = new CSS2DRenderer()
+    labels.domElement.className = 'dimension-label-layer'
+    labels.setSize(host.clientWidth, host.clientHeight)
+    host.appendChild(labels.domElement)
+    const leaders = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+    leaders.classList.add('dimension-leaders')
+    host.appendChild(leaders)
+    const dimensionGroup = new THREE.Group()
+    scene.add(dimensionGroup)
+    dimensionGroupRef.current = dimensionGroup
+
+    const controls = new OrbitControls(camera, renderer.domElement)
+    controls.target.set(0, 0, 20)
+    controls.enableDamping = true
+    controls.dampingFactor = 0.07
+    controls.minDistance = 3
+    controls.maxDistance = 3000
+    controls.minPolarAngle = 0.001
+    controls.maxPolarAngle = Math.PI - 0.001
+    controls.enablePan = true
+    controls.screenSpacePanning = true
+    controlsRef.current = controls
+
+    const grid = new THREE.GridHelper(400, 40, '#607278', '#29383b')
+    grid.rotation.x = Math.PI / 2
+    grid.position.z = -0.04
+    const gridMaterials = Array.isArray(grid.material) ? grid.material : [grid.material]
+    for (const material of gridMaterials) {
+      material.transparent = true
+      material.opacity = 0.42
+      material.depthWrite = false
+    }
+    gridRef.current = grid
+    scene.add(grid)
+
+    const axes = new THREE.AxesHelper(18)
+    axes.position.set(-48, -38, 0.025)
+    scene.add(axes)
+
+    scene.add(new THREE.HemisphereLight('#dce8e5', '#242d32', 2.05))
+    const key = new THREE.DirectionalLight('#ffe1bc', 3.15)
+    key.position.set(95, -115, 150)
+    scene.add(key)
+    const fill = new THREE.DirectionalLight('#a9d5df', 1.1)
+    fill.position.set(-110, 95, 90)
+    scene.add(fill)
+
+    const modelGroup = new THREE.Group()
+    modelGroup.name = 'CAD model'
+    modelGroupRef.current = modelGroup
+    scene.add(modelGroup)
+
+    const raycaster = new THREE.Raycaster()
+    const pointer = new THREE.Vector2()
+    const pick = (event: MouseEvent) => {
+      const rect = renderer.domElement.getBoundingClientRect()
+      pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1
+      pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1
+      raycaster.setFromCamera(pointer, camera)
+      const hit = raycaster.intersectObjects(modelGroup.children, false)[0]
+      if (!hit) return null
+      const featureId = String(hit.object.userData.featureId)
+      const faceId = selectionModeRef.current === 'face' ? String(hit.object.userData.faceId) : null
+      return { featureId, faceId }
+    }
+
+    const onPointerDown = (event: PointerEvent) => {
+      pointerStartRef.current = { x: event.clientX, y: event.clientY, button: event.button, pointerType: event.pointerType }
+      pointerDraggedRef.current = false
+      longPressTriggeredRef.current = false
+      pendingLongPressRef.current = null
+      suppressTouchContextMenuUntilRef.current = 0
+      if (event.pointerType === 'touch' && event.button === 0) {
+        longPressTimerRef.current = window.setTimeout(() => {
+          if (pointerDraggedRef.current || !pointerStartRef.current) return
+          const hit = pick(new MouseEvent('click', { clientX: event.clientX, clientY: event.clientY }))
+          if (!hit) return
+          longPressTriggeredRef.current = true
+          suppressTouchContextMenuUntilRef.current = Date.now() + 1500
+          pendingLongPressRef.current = {
+            ...hit,
+            selections: [...selectedItemsRef.current, hit],
+            x: event.clientX,
+            y: event.clientY,
+          }
+        }, 520)
+      }
+    }
+    const onPointerMove = (event: PointerEvent) => {
+      const start = pointerStartRef.current
+      if (!start) return
+      if (Math.hypot(event.clientX - start.x, event.clientY - start.y) > 5) {
+        pointerDraggedRef.current = true
+        if (longPressTimerRef.current !== null) window.clearTimeout(longPressTimerRef.current)
+        longPressTimerRef.current = null
+        pendingLongPressRef.current = null
+      }
+    }
+    const onPointerUp = (event: PointerEvent) => {
+      if (longPressTimerRef.current !== null) window.clearTimeout(longPressTimerRef.current)
+      longPressTimerRef.current = null
+      const pending = pendingLongPressRef.current
+      if (!pending) return
+      event.preventDefault()
+      pendingLongPressRef.current = null
+      pointerStartRef.current = null
+      if (deferredContextTimerRef.current !== null) window.clearTimeout(deferredContextTimerRef.current)
+      deferredContextTimerRef.current = window.setTimeout(() => {
+        onContextMenuRef.current(pending, true)
+        deferredContextTimerRef.current = null
+      }, 120)
+    }
+    const onCanvasClick = (event: MouseEvent) => {
+      if (event.button !== 0) return
+      if (longPressTriggeredRef.current) {
+        longPressTriggeredRef.current = false
+        pointerStartRef.current = null
+        return
+      }
+      if (pointerDraggedRef.current) {
+        pointerDraggedRef.current = false
+        pointerStartRef.current = null
+        return
+      }
+      const hit = pick(event)
+      onSelectRef.current(hit?.featureId ?? null, hit?.faceId ?? null, event.shiftKey)
+      pointerStartRef.current = null
+    }
+    const onCanvasContextMenu = (event: MouseEvent) => {
+      event.preventDefault()
+      if (pointerStartRef.current?.pointerType === 'touch' || Date.now() < suppressTouchContextMenuUntilRef.current || longPressTriggeredRef.current) return
+      if (pointerDraggedRef.current) {
+        pointerDraggedRef.current = false
+        pointerStartRef.current = null
+        return
+      }
+      const hit = pick(event)
+      if (hit) {
+        onContextMenuRef.current({
+          ...hit,
+          selections: [...selectedItemsRef.current, hit],
+          x: event.clientX,
+          y: event.clientY,
+        }, event.shiftKey)
+      }
+      pointerStartRef.current = null
+    }
+    renderer.domElement.addEventListener('pointerdown', onPointerDown)
+    renderer.domElement.addEventListener('pointermove', onPointerMove)
+    renderer.domElement.addEventListener('pointerup', onPointerUp)
+    renderer.domElement.addEventListener('pointercancel', onPointerUp)
+    renderer.domElement.addEventListener('click', onCanvasClick)
+    renderer.domElement.addEventListener('contextmenu', onCanvasContextMenu)
+
+    const resizeObserver = new ResizeObserver(() => {
+      const width = host.clientWidth
+      const height = host.clientHeight
+      if (!width || !height) return
+      camera.aspect = width / height
+      camera.updateProjectionMatrix()
+      renderer.setSize(width, height, false)
+      labels.setSize(width, height)
+    })
+    resizeObserver.observe(host)
+
+    let frame = 0
+    const render = () => {
+      controls.update()
+      renderer.render(scene, camera)
+      labels.render(scene, camera)
+      const placed: Array<{ x: number; y: number; width: number; height: number }> = []
+      const paths: string[] = []
+      for (const object of dimensionGroup.children) {
+        if (!(object instanceof CSS2DObject)) continue
+        const anchor = object.getWorldPosition(new THREE.Vector3()).project(camera)
+        if (anchor.z < -1 || anchor.z > 1) continue
+        const x = (anchor.x + 1) * host.clientWidth / 2
+        const y = (1 - anchor.y) * host.clientHeight / 2
+        const width = object.element.offsetWidth
+        const height = object.element.offsetHeight
+        let offset = [0, -18]
+        for (const candidate of [[0, -18], [0, 18], [0, -44], [0, 44], [-80, -18], [80, -18], [-80, 18], [80, 18], [0, -70], [0, 70]]) {
+          const box = { x: x + candidate[0] - width / 2, y: y + candidate[1] - height / 2, width, height }
+          if (box.x < 0 || box.y < 0 || box.x + width > host.clientWidth || box.y + height > host.clientHeight) continue
+          if (placed.some((other) => box.x < other.x + other.width + 5 && box.x + width + 5 > other.x && box.y < other.y + other.height + 5 && box.y + height + 5 > other.y)) continue
+          offset = candidate
+          break
+        }
+        object.element.style.marginLeft = `${offset[0]}px`
+        object.element.style.marginTop = `${offset[1]}px`
+        placed.push({ x: x + offset[0] - width / 2, y: y + offset[1] - height / 2, width, height })
+        paths.push(`<path d="M ${x} ${y} L ${x + offset[0]} ${y + offset[1]}" />`)
+      }
+      leaders.innerHTML = paths.join('')
+      frame = window.requestAnimationFrame(render)
+    }
+    render()
+
+    return () => {
+      window.cancelAnimationFrame(frame)
+      resizeObserver.disconnect()
+      renderer.domElement.removeEventListener('pointerdown', onPointerDown)
+      renderer.domElement.removeEventListener('pointermove', onPointerMove)
+      renderer.domElement.removeEventListener('pointerup', onPointerUp)
+      renderer.domElement.removeEventListener('pointercancel', onPointerUp)
+      renderer.domElement.removeEventListener('click', onCanvasClick)
+      renderer.domElement.removeEventListener('contextmenu', onCanvasContextMenu)
+      controls.dispose()
+      if (longPressTimerRef.current !== null) window.clearTimeout(longPressTimerRef.current)
+      if (deferredContextTimerRef.current !== null) window.clearTimeout(deferredContextTimerRef.current)
+      longPressTimerRef.current = null
+      deferredContextTimerRef.current = null
+      pendingLongPressRef.current = null
+      renderer.dispose()
+      host.removeChild(renderer.domElement)
+      host.removeChild(labels.domElement)
+      host.removeChild(leaders)
+      clearDimensions(dimensionGroup)
+      dimensionGroupRef.current = null
+      clearOutline(scene, outlineRef)
+      clearGroup(modelGroup)
+      modelGroupRef.current = null
+      sceneRef.current = null
+      cameraRef.current = null
+      controlsRef.current = null
+      gridRef.current = null
+    }
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    const group = modelGroupRef.current
+    if (!group) return
+    const items: Array<{ featureId: string; faceId: string | null; name: string; surfaceType: string; color: string; mesh: string }> = !useFaceMeshes
+      ? features.map((feature) => ({
+        featureId: feature.id,
+        faceId: null,
+        name: feature.name,
+        surfaceType: feature.kind,
+        color: feature.color,
+        mesh: feature.mesh,
+      }))
+      : faces.map((face) => ({
+        featureId: face.featureId,
+        faceId: face.id,
+        name: face.name,
+        surfaceType: face.surfaceType,
+        color: face.color,
+        mesh: face.mesh,
+      }))
+    if (items.length === 0) {
+      clearGroup(group)
+      return
+    }
+
+    const loader = new STLLoader()
+    const loadItems = async () => {
+      const meshes = await Promise.all(items.map(async (item) => {
+        const geometry = await loader.loadAsync(`${item.mesh}?revision=${encodeURIComponent(revision)}`)
+        geometry.computeVertexNormals()
+        const material = new THREE.MeshStandardMaterial({
+          color: (item.faceId ? appearanceRef.current.faces[item.faceId] : undefined) ?? appearanceRef.current.bodies[item.featureId] ?? item.color,
+          metalness: 0.28,
+          roughness: 0.4,
+          emissive: new THREE.Color('#000000'),
+          side: useFaceMeshes ? THREE.DoubleSide : THREE.FrontSide,
+        })
+        const mesh = new THREE.Mesh(geometry, material)
+        mesh.name = selectionMode === 'face' ? `${item.name} · ${item.surfaceType}` : item.name
+        mesh.userData.featureId = item.featureId
+        mesh.userData.faceId = item.faceId
+        mesh.userData.sourceColor = item.color
+        mesh.userData.baseColor = material.color.clone()
+        const isSelected = selectedItemsRef.current.some((selection) => selection.featureId === item.featureId && (!selection.faceId || selection.faceId === item.faceId))
+        const isFaceSelected = Boolean(item.faceId) && selectedItemsRef.current.some((selection) => selection.faceId === item.faceId)
+        const hasOtherFaceSelection = selectedItemsRef.current.some((selection) => selection.faceId) && !isSelected
+        updateHighlight(mesh, isSelected, isFaceSelected, hasOtherFaceSelection)
+        return mesh
+      }))
+
+      if (cancelled) {
+        meshes.forEach(disposeMesh)
+        return
+      }
+      clearGroup(group)
+      for (const mesh of meshes) group.add(mesh)
+
+      const bounds = new THREE.Box3().setFromObject(group)
+      if (!bounds.isEmpty()) {
+        const size = bounds.getSize(new THREE.Vector3())
+        const center = bounds.getCenter(new THREE.Vector3())
+        const diagonal = Math.max(size.length(), 1)
+        const fitKey = `${revision}:${features[0]?.mesh ?? ''}`
+        if (cameraFitKeyRef.current !== fitKey) {
+          cameraFitKeyRef.current = fitKey
+          centerRef.current.copy(center)
+          distanceRef.current = diagonal * 1.5
+          controlsRef.current?.target.copy(center)
+          const camera = cameraRef.current
+          if (camera) {
+            positionCamera(camera, center, diagonal * 1.5, viewRef.current)
+            camera.lookAt(center)
+          }
+          controlsRef.current?.update()
+        }
+      }
+    }
+    void loadItems().catch((error: unknown) => {
+      if (!cancelled) console.error('Could not load the CAD preview', error)
+    })
+
+    return () => {
+      cancelled = true
+    }
+  }, [features, faces, revision, selectionMode, useFaceMeshes])
+
+  useEffect(() => {
+    if (gridRef.current) gridRef.current.visible = showGrid
+  }, [showGrid])
+
+  useEffect(() => {
+    const camera = cameraRef.current
+    const controls = controlsRef.current
+    if (!camera || !controls || viewRef.current === cameraView) return
+    viewRef.current = cameraView
+    const center = centerRef.current
+    const distance = distanceRef.current
+    controls.target.copy(center)
+    positionCamera(camera, center, distance, cameraView)
+    camera.lookAt(center)
+    controls.update()
+  }, [cameraView])
+
+  useEffect(() => {
+    if (!modelGroupRef.current) return
+    modelGroupRef.current.traverse((object) => {
+      if (!(object instanceof THREE.Mesh)) return
+      const color = (object.userData.faceId ? appearance.faces[object.userData.faceId] : undefined) ?? appearance.bodies[object.userData.featureId] ?? object.userData.sourceColor
+      object.userData.baseColor = new THREE.Color(color)
+      const isSelected = selectedItems.some((selection) => selection.featureId === object.userData.featureId
+        && (!selection.faceId || selection.faceId === object.userData.faceId))
+      const isFaceSelected = Boolean(object.userData.faceId)
+        && selectedItems.some((selection) => selection.faceId === object.userData.faceId)
+      const hasOtherFaceSelection = selectedItems.some((selection) => selection.faceId) && !isSelected
+      updateHighlight(object, isSelected, isFaceSelected, hasOtherFaceSelection)
+    })
+    clearOutline(sceneRef.current, outlineRef)
+    if (sceneRef.current) {
+      const bodyIds = new Set(selectedItems.filter((selection) => !selection.faceId).map((selection) => selection.featureId))
+      for (const bodyId of bodyIds) {
+        const bounds = new THREE.Box3()
+        for (const object of modelGroupRef.current.children) {
+          if (object.userData.featureId === bodyId) bounds.expandByObject(object)
+        }
+        if (bounds.isEmpty()) continue
+        const outline = new THREE.Box3Helper(bounds, '#8dd9bd')
+        const outlineMaterial = outline.material as THREE.LineBasicMaterial
+        outlineMaterial.depthTest = false
+        outline.renderOrder = 10
+        sceneRef.current.add(outline)
+        outlineRef.current.push(outline)
+      }
+    }
+  }, [selectedFeatureId, selectedFaceId, selectedItems, appearance])
+
+  useEffect(() => {
+    const group = dimensionGroupRef.current
+    if (!group) return
+    clearDimensions(group)
+    const selectedFaces = new Set(selectedItems.flatMap((selection) => selection.faceId ? [selection.faceId] : []))
+    for (const face of faces) {
+      for (const edge of face.edges ?? []) {
+        const pin = pinnedDimensions.find((item) => item.faceId === face.id && item.edgeId === edge.id)
+        if (!selectedFaces.has(face.id) && !pin) continue
+        const points = edge.points.map((point) => new THREE.Vector3(...point as [number, number, number]))
+        const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(points), new THREE.LineBasicMaterial({ color: pin ? '#8ed9bd' : '#ffd38b', depthTest: false }))
+        line.renderOrder = 12
+        group.add(line)
+        const button = document.createElement('button')
+        button.type = 'button'
+        button.className = `edge-dimension${pin ? ' pinned' : ''}`
+        button.textContent = `${pin ? '● ' : ''}E${edge.index} · ${edge.length.toFixed(1)} mm${pin?.targetLength ? ` → ${pin.targetLength}` : ''}`
+        button.title = `${face.name} · Edge ${edge.index} · ${edge.curveType} · ${edge.length.toFixed(3)} mm. Click to ${pin ? 'unpin' : 'pin'}.`
+        button.setAttribute('aria-label', `${pin ? 'Unpin' : 'Pin'} ${face.name} edge ${edge.index}, ${edge.length.toFixed(1)} millimetres`)
+        button.setAttribute('aria-pressed', String(Boolean(pin)))
+        button.addEventListener('pointerdown', (event) => event.stopPropagation())
+        button.addEventListener('click', (event) => {
+          event.stopPropagation()
+          onToggleDimensionRef.current(face.id, edge.id)
+        })
+        const label = new CSS2DObject(button)
+        const midpoint = new THREE.CatmullRomCurve3(points).getPoint(0.5)
+        label.position.copy(midpoint)
+        group.add(label)
+      }
+    }
+    return () => clearDimensions(group)
+  }, [faces, selectedItems, pinnedDimensions])
+
+  return <div className="viewport-canvas" ref={hostRef} aria-label="Interactive BREP CAD preview" />
+}
+
+function clearGroup(group: THREE.Group) {
+  for (const child of [...group.children]) {
+    group.remove(child)
+    if (child instanceof THREE.Mesh) disposeMesh(child)
+  }
+}
+
+function disposeMesh(mesh: THREE.Mesh) {
+  mesh.geometry.dispose()
+  const material = mesh.material
+  if (Array.isArray(material)) material.forEach((entry) => entry.dispose())
+  else material.dispose()
+}
+
+function updateHighlight(mesh: THREE.Mesh, featureSelected: boolean, faceSelected: boolean, hasFaceSelection: boolean) {
+  const material = mesh.material as THREE.MeshStandardMaterial
+  const baseColor = mesh.userData.baseColor as THREE.Color | undefined
+  if (baseColor) material.color.copy(baseColor)
+  if (hasFaceSelection && featureSelected && !faceSelected) material.color.multiplyScalar(0.52)
+  if (faceSelected) material.color.lerp(new THREE.Color('#ffd18a'), 0.2)
+  material.emissive.set(faceSelected ? '#ed982f' : featureSelected && !hasFaceSelection ? '#80511f' : '#000000')
+  material.emissiveIntensity = faceSelected ? 0.25 : featureSelected && !hasFaceSelection ? 0.1 : 0
+}
+
+function clearOutline(scene: THREE.Scene | null, outlineRef: { current: THREE.Box3Helper[] }) {
+  if (!scene) return
+  for (const outline of outlineRef.current) {
+    scene.remove(outline)
+    outline.geometry.dispose()
+    const material = outline.material
+    if (Array.isArray(material)) material.forEach((entry) => entry.dispose())
+    else material.dispose()
+  }
+  outlineRef.current = []
+}
+
+function positionCamera(camera: THREE.PerspectiveCamera, center: THREE.Vector3, distance: number, view: CameraView) {
+  if (view === 'top') camera.position.set(center.x, center.y, center.z + distance * 1.4)
+  if (view === 'bottom') camera.position.set(center.x, center.y, center.z - distance * 1.4)
+  if (view === 'front') camera.position.set(center.x, center.y - distance * 1.4, center.z + distance * 0.14)
+  if (view === 'back') camera.position.set(center.x, center.y + distance * 1.4, center.z + distance * 0.14)
+  if (view === 'left') camera.position.set(center.x - distance * 1.4, center.y, center.z + distance * 0.14)
+  if (view === 'right') camera.position.set(center.x + distance * 1.4, center.y, center.z + distance * 0.14)
+  if (view === 'iso') camera.position.set(center.x + distance, center.y - distance * 1.15, center.z + distance * 0.8)
+}
+
+function clearDimensions(group: THREE.Group) {
+  for (const object of [...group.children]) {
+    if (object instanceof THREE.Line) {
+      object.geometry.dispose()
+      const material = object.material as THREE.Material
+      material.dispose()
+    }
+    group.remove(object)
+  }
+}
