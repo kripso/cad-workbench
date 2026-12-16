@@ -53,7 +53,7 @@ RUN npm install --prefix /opt/cad-sandbox --no-fund --no-audit @openai/codex@0.1
 ARG CODEX_VERSION=latest
 RUN npm install --prefix /opt/codex --no-fund --no-audit "@openai/codex@${CODEX_VERSION}" \
   && /opt/codex/node_modules/.bin/codex --version
-COPY server.mjs codex.mjs codex-release.mjs cad-tool.mjs workbench-skills.mjs chat-photos.mjs /app/
+COPY server.mjs codex.mjs codex-release.mjs cad-tool.mjs cad-views.mjs workbench-skills.mjs chat-photos.mjs /app/
 
 USER ${CAD_UID}:${CAD_GID}
 EXPOSE 8000

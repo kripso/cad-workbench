@@ -1,3 +1,4 @@
+from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -5,9 +6,12 @@ import unittest
 from unittest.mock import patch
 
 from build123d import Box, export_step, export_stl
+import numpy as np
+from PIL import Image
 
 from cad_cli import cli
 from cad_cli.import_file import publish
+from cad_cli.views import _scan
 
 
 class ImportTests(unittest.TestCase):
@@ -28,7 +32,30 @@ class ImportTests(unittest.TestCase):
 
     def manifest(self, key):
         self.assertEqual(json.loads(self.catalog.read_text())["activeModelId"], key)
-        return json.loads((self.previews / key / "manifest.json").read_text())
+        metadata = json.loads((self.previews / key / "manifest.json").read_text())
+        self.assertEqual(set(metadata["views"]), {"front", "top", "iso"})
+        for name, view in metadata["views"].items():
+            png = self.previews / key / f"{name}.png"
+            self.assertEqual(view["url"], f"/generated/models/{key}/{name}.png")
+            self.assertEqual(sha256(png.read_bytes()).hexdigest(), view["sha256"])
+            with Image.open(png) as image:
+                self.assertEqual(image.format, "PNG")
+                self.assertEqual(max(image.size), 768)
+                self.assertNotEqual(image.getpixel((0, 0)), image.getpixel((image.width // 2, image.height // 2)))
+                if name == "front":  # Box(2, 3, 5) projects to 2 x 5
+                    self.assertLess(image.width / image.height, 0.5)
+                if name == "top":  # 2 x 3
+                    self.assertGreater(image.width / image.height, 0.6)
+        return metadata
+
+    def test_depth_across_multiple_scan_batches(self):
+        # The nearest triangle is in the second batch, which has just one entry.
+        triangles = np.tile([[1., 1., 0.], [7., 1., 0.], [1., 7., 0.]], (513, 1, 1))
+        triangles[-1, :, 2] = 4
+        depth, owner = _scan(triangles, 8, 8)
+        self.assertEqual(depth[2, 2], 4)
+        self.assertEqual(owner[2, 2], 512)
+        self.assertEqual(owner[7, 7], -1)
 
     def test_solid_round_trip(self):
         original = self.inputs / "sample-a.step"

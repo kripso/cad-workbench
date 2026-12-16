@@ -113,6 +113,15 @@ export function CodexPanel({ connection, modelName, skillsOpen, setSkillsOpen, c
     { icon: ScanLine, label: 'Check printability', prompt: `Check ${subject} for thin walls, overhangs and printing clearances. Explain any issues before making edits.` },
   ]
   useEffect(() => {
+    const area = log.current
+    if (!area) return
+    const observer = new ResizeObserver(() => {
+      if (stick.current) area.scrollTop = area.scrollHeight
+    })
+    observer.observe(area)
+    return () => observer.disconnect()
+  }, [])
+  useEffect(() => {
     if (stick.current && log.current) log.current.scrollTop = log.current.scrollHeight
   }, [chat?.partial, chat?.messages.length, chat?.progress, skillsOpen])
   useEffect(() => {

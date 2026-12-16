@@ -1,12 +1,12 @@
-import { useEffect, useRef } from 'react'
-import { EyeOff } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { EyeOff, RotateCcw } from 'lucide-react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { CSS2DObject, CSS2DRenderer } from 'three/addons/renderers/CSS2DRenderer.js'
 import { STLLoader } from 'three/addons/loaders/STLLoader.js'
 
 export type CameraView = 'iso' | 'top' | 'bottom' | 'front' | 'back' | 'left' | 'right'
-export type SelectionMode = 'body' | 'face'
+export type SelectionMode = 'body' | 'face' | 'move'
 
 export interface GeometrySelection {
   featureId: string
@@ -74,6 +74,7 @@ interface ThreeViewportProps {
   fitRequest: number
   cameraView: CameraView
   showGrid: boolean
+  onFinishMove: () => void
   onHideBody: (id: string) => void
   onSelect: (featureId: string | null, faceId: string | null, additive: boolean) => void
   onContextMenu: (selection: ViewportContext, additive: boolean) => void
@@ -81,9 +82,14 @@ interface ThreeViewportProps {
   onToggleDimension: (faceId: string, edgeId: string) => void
 }
 
-export function ThreeViewport({ visible, onHideBody, hiddenBodies, features, faces, revision, selectedFeatureId, selectedFaceId, selectedItems, selectionMode, fitRequest, cameraView, showGrid, appearance, onSelect, onContextMenu, pinnedDimensions, onToggleDimension }: ThreeViewportProps) {
+export function ThreeViewport({ onFinishMove, visible, onHideBody, hiddenBodies, features, faces, revision, selectedFeatureId, selectedFaceId, selectedItems, selectionMode, fitRequest, cameraView, showGrid, appearance, onSelect, onContextMenu, pinnedDimensions, onToggleDimension }: ThreeViewportProps) {
   const requestRenderRef = useRef<(() => void) | null>(null)
   const visibleRef = useRef(visible)
+  // Only the viewport owns these translations. Model coordinates remain unchanged.
+  const offsets = useRef(new Map<string, THREE.Vector3>())
+  const [movedRevision, setMovedRevision] = useState<string | null>(null)
+  const moving = selectionMode === 'move'
+  const faceMode = selectionMode === 'face'
   const bodyButton = useRef<HTMLButtonElement>(null)
   const selectedBody = features.find(feature => feature.id === selectedFeatureId && !hiddenBodies.has(feature.id))
   const selectedBounds = useRef<THREE.Box3 | null>(null)
@@ -99,6 +105,7 @@ export function ThreeViewport({ visible, onHideBody, hiddenBodies, features, fac
   const hostRef = useRef<HTMLDivElement>(null)
   const onSelectRef = useRef(onSelect)
   const onContextMenuRef = useRef(onContextMenu)
+  const revisionRef = useRef(revision)
   const selectionModeRef = useRef(selectionMode)
   const selectedItemsRef = useRef(selectedItems)
   const hiddenRef = useRef(hiddenBodies)
@@ -106,7 +113,7 @@ export function ThreeViewport({ visible, onHideBody, hiddenBodies, features, fac
   const sceneRef = useRef<THREE.Scene | null>(null)
   const outlineRef = useRef<THREE.Box3Helper[]>([])
   const appearanceRef = useRef(appearance)
-  const useFaceMeshes = selectionMode === 'face' || selectedItems.some((item) => item.faceId)
+  const useFaceMeshes = faceMode || selectedItems.some((item) => item.faceId)
     || faces.some((face) => Boolean(appearance.faces[face.id]))
   useEffect(() => { appearanceRef.current = appearance }, [appearance])
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null)
@@ -114,6 +121,9 @@ export function ThreeViewport({ visible, onHideBody, hiddenBodies, features, fac
   const gridRef = useRef<THREE.GridHelper | null>(null)
   const viewRef = useRef<CameraView>(cameraView)
   const cameraFitKeyRef = useRef('')
+  const dragRef = useRef<{
+    pointer: number; id: string; plane: THREE.Plane; start: THREE.Vector3; origin: THREE.Vector3
+  } | null>(null)
   const pointerStartRef = useRef<{ x: number; y: number; button: number; pointerType: string } | null>(null)
   const pointerDraggedRef = useRef(false)
   const longPressTimerRef = useRef<number | null>(null)
@@ -121,6 +131,35 @@ export function ThreeViewport({ visible, onHideBody, hiddenBodies, features, fac
   const pendingLongPressRef = useRef<ViewportContext | null>(null)
   const longPressTriggeredRef = useRef(false)
   const suppressTouchContextMenuUntilRef = useRef(0)
+
+  function placePart(id: string, position: THREE.Vector3) {
+    const delta = position.clone().sub(offsets.current.get(id) ?? new THREE.Vector3())
+    if (position.lengthSq() < 1e-12) offsets.current.delete(id)
+    else offsets.current.set(id, position)
+    for (const mesh of modelGroupRef.current?.children ?? []) {
+      if (mesh.userData.featureId === id) mesh.position.copy(position)
+    }
+    for (const edge of dimensionGroupRef.current?.children ?? []) {
+      if (edge.userData.featureId === id) edge.position.add(delta)
+    }
+    for (const outline of outlineRef.current) {
+      if (outline.userData.featureId === id) outline.box.translate(delta)
+    }
+    requestRenderRef.current?.()
+  }
+
+  function resetParts() {
+    dragRef.current = null
+    for (const id of offsets.current.keys()) placePart(id, new THREE.Vector3())
+    setMovedRevision(null)
+    fitVisible()
+  }
+
+  useEffect(() => {
+    revisionRef.current = revision
+    offsets.current.clear()
+    dragRef.current = null
+  }, [revision])
 
   useEffect(() => {
     onSelectRef.current = onSelect
@@ -132,7 +171,12 @@ export function ThreeViewport({ visible, onHideBody, hiddenBodies, features, fac
 
   useEffect(() => {
     selectionModeRef.current = selectionMode
-  }, [selectionMode])
+    const drag = dragRef.current
+    if (drag && (!visible || selectionMode !== 'move')) {
+      dragRef.current = null
+      placePart(drag.id, drag.origin)
+    }
+  }, [selectionMode, visible])
 
   useEffect(() => {
     selectedItemsRef.current = selectedItems
@@ -211,16 +255,39 @@ export function ThreeViewport({ visible, onHideBody, hiddenBodies, features, fac
 
     const raycaster = new THREE.Raycaster()
     const pointer = new THREE.Vector2()
-    const pick = (event: MouseEvent) => {
+    const setRay = (event: MouseEvent) => {
       const rect = renderer.domElement.getBoundingClientRect()
       pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1
       pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1
       raycaster.setFromCamera(pointer, camera)
+    }
+    const pick = (event: MouseEvent) => {
+      setRay(event)
       const hit = raycaster.intersectObjects(modelGroup.children.filter(mesh => mesh.visible), false)[0]
       if (!hit) return null
       const featureId = String(hit.object.userData.featureId)
       const faceId = selectionModeRef.current === 'face' ? String(hit.object.userData.faceId) : null
-      return { featureId, faceId }
+      return { featureId, faceId, point: hit.point }
+    }
+
+    // Capture part drags before OrbitControls. Empty space keeps its usual orbit gesture.
+    const startDrag = (event: PointerEvent) => {
+      if (selectionModeRef.current !== 'move' || event.button !== 0) return
+      if (dragRef.current) {
+        event.stopImmediatePropagation()
+        return
+      }
+      if (!event.isPrimary) return
+      const hit = pick(event)
+      if (!hit) return
+      event.stopImmediatePropagation()
+      renderer.domElement.setPointerCapture(event.pointerId)
+      pointerDraggedRef.current = true
+      dragRef.current = {
+        pointer: event.pointerId, id: hit.featureId,
+        plane: new THREE.Plane().setFromNormalAndCoplanarPoint(camera.getWorldDirection(new THREE.Vector3()), hit.point),
+        start: hit.point, origin: offsets.current.get(hit.featureId)?.clone() ?? new THREE.Vector3(),
+      }
     }
 
     const onPointerDown = (event: PointerEvent) => {
@@ -246,6 +313,13 @@ export function ThreeViewport({ visible, onHideBody, hiddenBodies, features, fac
       }
     }
     const onPointerMove = (event: PointerEvent) => {
+      const drag = dragRef.current
+      if (drag?.pointer === event.pointerId) {
+        setRay(event)
+        const point = raycaster.ray.intersectPlane(drag.plane, new THREE.Vector3())
+        if (point) placePart(drag.id, point.sub(drag.start).add(drag.origin))
+        return
+      }
       const start = pointerStartRef.current
       if (!start) return
       if (Math.hypot(event.clientX - start.x, event.clientY - start.y) > 5) {
@@ -255,6 +329,15 @@ export function ThreeViewport({ visible, onHideBody, hiddenBodies, features, fac
         pendingLongPressRef.current = null
       }
     }
+    const endDrag = (event: PointerEvent) => {
+      const drag = dragRef.current
+      if (drag?.pointer !== event.pointerId) return
+      event.stopImmediatePropagation()
+      dragRef.current = null
+      if (event.type !== 'pointerup') placePart(drag.id, drag.origin)
+      setMovedRevision(offsets.current.size ? revisionRef.current : null)
+    }
+
     const onPointerUp = (event: PointerEvent) => {
       if (longPressTimerRef.current !== null) window.clearTimeout(longPressTimerRef.current)
       longPressTimerRef.current = null
@@ -281,6 +364,7 @@ export function ThreeViewport({ visible, onHideBody, hiddenBodies, features, fac
         pointerStartRef.current = null
         return
       }
+      if (selectionModeRef.current === 'move') return
       const hit = pick(event)
       onSelectRef.current(hit?.featureId ?? null, hit?.faceId ?? null, event.shiftKey)
       pointerStartRef.current = null
@@ -304,6 +388,10 @@ export function ThreeViewport({ visible, onHideBody, hiddenBodies, features, fac
       }
       pointerStartRef.current = null
     }
+    renderer.domElement.addEventListener('pointerdown', startDrag, true)
+    renderer.domElement.addEventListener('pointerup', endDrag, true)
+    renderer.domElement.addEventListener('pointercancel', endDrag, true)
+    renderer.domElement.addEventListener('lostpointercapture', endDrag)
     renderer.domElement.addEventListener('pointerdown', onPointerDown)
     renderer.domElement.addEventListener('pointermove', onPointerMove)
     renderer.domElement.addEventListener('pointerup', onPointerUp)
@@ -345,7 +433,7 @@ export function ThreeViewport({ visible, onHideBody, hiddenBodies, features, fac
       // frame. Once the camera settles, no further frames are requested.
       frame = null
       if (!visibleRef.current || document.hidden) return
-      controls.update()
+      if (!dragRef.current) controls.update()
       renderer.render(scene, camera)
       labels.render(scene, camera)
       const placed: Array<{ x: number; y: number; width: number; height: number }> = []
@@ -354,7 +442,10 @@ export function ThreeViewport({ visible, onHideBody, hiddenBodies, features, fac
       const button = bodyButton.current
       if (button && selectedBounds.current) {
         projection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
-        projected.copy(selectedBounds.current).applyMatrix4(projection)
+        projected.copy(selectedBounds.current)
+        const offset = offsets.current.get(button.dataset.body!)
+        if (offset) projected.translate(offset)
+        projected.applyMatrix4(projection)
         const w = host.clientWidth, h = host.clientHeight
         const size = button.offsetWidth
         const left = (projected.min.x + 1) * w / 2
@@ -412,6 +503,10 @@ export function ThreeViewport({ visible, onHideBody, hiddenBodies, features, fac
       renderer.domElement.removeEventListener('webglcontextrestored', requestRender)
       if (frame !== null) window.cancelAnimationFrame(frame)
       resizeObserver.disconnect()
+      renderer.domElement.removeEventListener('pointerdown', startDrag, true)
+      renderer.domElement.removeEventListener('pointerup', endDrag, true)
+      renderer.domElement.removeEventListener('pointercancel', endDrag, true)
+      renderer.domElement.removeEventListener('lostpointercapture', endDrag)
       renderer.domElement.removeEventListener('pointerdown', onPointerDown)
       renderer.domElement.removeEventListener('pointermove', onPointerMove)
       renderer.domElement.removeEventListener('pointerup', onPointerUp)
@@ -482,7 +577,7 @@ export function ThreeViewport({ visible, onHideBody, hiddenBodies, features, fac
           side: useFaceMeshes ? THREE.DoubleSide : THREE.FrontSide,
         })
         const mesh = new THREE.Mesh(geometry, material)
-        mesh.name = selectionMode === 'face' ? `${item.name} · ${item.surfaceType}` : item.name
+        mesh.name = faceMode ? `${item.name} · ${item.surfaceType}` : item.name
         mesh.userData.featureId = item.featureId
         mesh.userData.faceId = item.faceId
         mesh.userData.sourceColor = item.color
@@ -500,6 +595,8 @@ export function ThreeViewport({ visible, onHideBody, hiddenBodies, features, fac
       }
       clearGroup(group)
       for (const mesh of meshes) {
+        const offset = offsets.current.get(mesh.userData.featureId)
+        if (offset) mesh.position.copy(offset)
         mesh.visible = !hiddenRef.current.has(mesh.userData.featureId)
         group.add(mesh)
       }
@@ -518,7 +615,7 @@ export function ThreeViewport({ visible, onHideBody, hiddenBodies, features, fac
     return () => {
       cancelled = true
     }
-  }, [features, faces, revision, selectionMode, useFaceMeshes])
+  }, [features, faces, revision, faceMode, useFaceMeshes])
 
   // Keep the loaded meshes and the current orbit while changing visibility.
   useEffect(() => {
@@ -575,12 +672,17 @@ export function ThreeViewport({ visible, onHideBody, hiddenBodies, features, fac
     if (sceneRef.current) {
       const bodyIds = new Set(selectedItems.filter((selection) => !selection.faceId).map((selection) => selection.featureId))
       for (const bodyId of bodyIds) {
-        const bounds = new THREE.Box3()
-        for (const object of modelGroupRef.current.children) {
-          if (object.visible && object.userData.featureId === bodyId) bounds.expandByObject(object)
-        }
-        if (bounds.isEmpty()) continue
+        // The previous revision's meshes may still be on screen during loading.
+        const feature = features.find(item => item.id === bodyId)
+        if (!feature || hiddenBodies.has(bodyId)) continue
+        const bounds = new THREE.Box3(
+          new THREE.Vector3().fromArray(feature.bounds.min),
+          new THREE.Vector3().fromArray(feature.bounds.max),
+        )
+        const offset = offsets.current.get(bodyId)
+        if (offset) bounds.translate(offset)
         const outline = new THREE.Box3Helper(bounds, '#8dd9bd')
+        outline.userData.featureId = bodyId
         const outlineMaterial = outline.material as THREE.LineBasicMaterial
         outlineMaterial.depthTest = false
         outline.renderOrder = 10
@@ -588,7 +690,7 @@ export function ThreeViewport({ visible, onHideBody, hiddenBodies, features, fac
         outlineRef.current.push(outline)
       }
     }
-  }, [selectedFeatureId, selectedFaceId, selectedItems, appearance])
+  }, [selectedFeatureId, selectedFaceId, selectedItems, appearance, features, hiddenBodies])
 
   useEffect(() => {
     const group = dimensionGroupRef.current
@@ -602,6 +704,9 @@ export function ThreeViewport({ visible, onHideBody, hiddenBodies, features, fac
         if (!selectedFaces.has(face.id) && !pin) continue
         const points = edge.points.map((point) => new THREE.Vector3(...point as [number, number, number]))
         const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(points), new THREE.LineBasicMaterial({ color: pin ? '#8ed9bd' : '#ffd38b', depthTest: false }))
+        const offset = offsets.current.get(face.featureId)
+        line.userData.featureId = face.featureId
+        if (offset) line.position.copy(offset)
         line.renderOrder = 12
         group.add(line)
         const button = document.createElement('button')
@@ -618,7 +723,9 @@ export function ThreeViewport({ visible, onHideBody, hiddenBodies, features, fac
         })
         const label = new CSS2DObject(button)
         const midpoint = new THREE.CatmullRomCurve3(points).getPoint(0.5)
+        label.userData.featureId = face.featureId
         label.position.copy(midpoint)
+        if (offset) label.position.add(offset)
         group.add(label)
       }
     }
@@ -629,13 +736,22 @@ export function ThreeViewport({ visible, onHideBody, hiddenBodies, features, fac
   useEffect(() => {
     visibleRef.current = visible
     requestRenderRef.current?.()
-  }, [visible, showGrid, hiddenBodies, selectedBody, selectedItems, pinnedDimensions, appearance, cameraView, fitRequest])
+  }, [visible, moving, showGrid, hiddenBodies, selectedBody, selectedItems, pinnedDimensions, appearance, cameraView, fitRequest])
 
-  return <div className="viewport-canvas" ref={hostRef} aria-label="Interactive BREP CAD preview">
-    {selectedBody && <button ref={bodyButton} type="button" className="body-eye"
-      aria-label={`Hide ${selectedBody.name}`} title={`Hide ${selectedBody.name}`}
-      onClick={() => onHideBody(selectedBody.id)}><EyeOff size={19}/></button>}
-  </div>
+  return <>
+    <div className={moving ? 'viewport-canvas moving' : 'viewport-canvas'} ref={hostRef} aria-label="Interactive BREP CAD preview">
+      {!moving && selectedBody && <button data-body={selectedBody.id} ref={bodyButton} type="button" className="body-eye"
+        aria-label={`Hide ${selectedBody.name}`} title={`Hide ${selectedBody.name}`}
+        onClick={() => onHideBody(selectedBody.id)}><EyeOff size={19}/></button>}
+    </div>
+    {(moving || movedRevision === revision) && <div className={moving ? 'move-bar' : 'move-bar compact'}>
+      {moving && <span>Drag a part · View only</span>}
+      {movedRevision === revision && <button type="button" onClick={resetParts} aria-label="Reset part positions">
+        <RotateCcw size={16}/>{moving ? 'Reset' : 'Reset parts'}
+      </button>}
+      {moving && <button type="button" className="move-done" onClick={onFinishMove}>Done</button>}
+    </div>}
+  </>
 }
 
 function clearGroup(group: THREE.Group) {

@@ -17,6 +17,7 @@ from types import ModuleType
 from build123d import Color, Compound, Pos, Rot, Unit, export_brep, export_gltf, export_step, export_stl
 
 from .model import CADModel
+from .views import render_views
 
 ROOT = Path(__file__).resolve().parents[1]
 MODELS_DIR = ROOT / "models"
@@ -210,7 +211,7 @@ def _commit_files(model_id: str, staged: Path, files: list[Path]) -> None:
             destination = preview_features / source.name
         elif source.parent.name == "faces":
             destination = preview_faces / source.name
-        elif source.suffix in {".stl", ".glb", ".step", ".brep", ".zip"}:
+        elif source.suffix in {".stl", ".glb", ".step", ".brep", ".zip", ".png"}:
             destination = target_dir / source.name
         else:
             continue
@@ -300,8 +301,9 @@ def render_model(source: ModelSource, *, update_catalog: bool = True) -> dict:
                 archive.writestr("PRINTING.md", model.print_notes)
 
         metadata = _metadata(source, model, assembly, revision, face_records)
+        render_views(staged, metadata)
         (staged / "manifest.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
-        files = [*staged_features.iterdir(), *staged_faces.iterdir(), staged / "model.step", staged / "model.brep", staged / "model.stl", staged / "model.glb", staged / "parts.zip"]
+        files = [*staged.glob("*.png"), *staged_features.iterdir(), *staged_faces.iterdir(), staged / "model.step", staged / "model.brep", staged / "model.stl", staged / "model.glb", staged / "parts.zip"]
         _commit_files(source.id, staged, files)
 
     if update_catalog:
@@ -310,6 +312,8 @@ def render_model(source: ModelSource, *, update_catalog: bool = True) -> dict:
 
 
 def _print_manifest(metadata: dict) -> None:
+    if metadata.get("views"):
+        print(f"Views: public/generated/models/{metadata['modelId']}/ · front.png · top.png · iso.png")
     if metadata.get("meshOnly"):
         print(f"{metadata['name']} · STL reference mesh · assumed mm")
         return
@@ -325,7 +329,7 @@ def _parser() -> argparse.ArgumentParser:
     commands.add_parser("models", help="list Python model sources and rendered previews")
     validate = commands.add_parser("validate", help="build a source model and check its BREP geometry")
     validate.add_argument("model_id", nargs="?")
-    render = commands.add_parser("render", help="export one model as STEP, BREP, STL, and glTF")
+    render = commands.add_parser("render", help="export one model as STEP, BREP, STL, glTF and PNG views")
     render.add_argument("model_id", nargs="?")
     commands.add_parser("render-all", help="render every Python model source")
     info = commands.add_parser("info", help="show information from a rendered model")

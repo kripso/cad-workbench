@@ -47,6 +47,13 @@ dimensions**, the eye beside each body toggles its visibility. Hold or right-cli
 Visibility stays with each design for this session and leaves exports intact.
 Pins on hidden bodies are excluded from chat until you show those bodies again.
 
+Choose **Move** beside Body and Face, then drag a part to separate it in
+the preview. Drag empty space to orbit, or change camera views to move
+along a different plane. **Done** keeps the arrangement for inspection.
+**Reset parts** restores the assembly. Offsets clear when you switch projects
+or load a new revision. They never change the CAD source, measurements,
+exports or geometry sent to Codex.
+
 ### Personal skills and attachments
 
 Open **Skills** beside Chat and enter a preference in one sentence, or
@@ -103,6 +110,20 @@ uv run cad render tall-shoe-rack
 ```
 
 The viewer refreshes from `public/generated/` after each render. Exports include STEP, BREP, STL, glTF, selectable body/face meshes, and a print-oriented `parts.zip`.
+
+### Visual checks in Codex
+
+Each render saves orthographic `front.png`, `top.png` and `iso.png` under
+`public/generated/models/<model-id>/`. The PNGs are drawn on the CPU from
+the assembled meshes in millimetres. They use model colours, independent of
+viewer overrides, hidden parts and temporary offsets.
+
+The workbench sends these views to the selected image-capable Codex model
+after a successful render in its conversation. A local CLI render makes
+no model request by itself. The next message in that design includes the
+latest views if Codex hasn't seen that revision yet. Images use model
+context. They help check appearance and alignment, while exact dimensions,
+interference and internal geometry still require CAD checks.
 
 ## Local UI development
 

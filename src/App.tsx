@@ -7,7 +7,7 @@ import {
   Check,
   ChevronDown,
   Circle,
-  Focus, Eye, EyeOff,
+  Focus, Eye, EyeOff, Move,
   Grid2X2,
   Layers,
   MessageCircle, PanelRightOpen,
@@ -78,6 +78,7 @@ function uniqueSelections(items: GeometrySelection[]) {
   return items.filter((item, index) => items.findIndex((candidate) => candidate.featureId === item.featureId && candidate.faceId === item.faceId) === index)
 }
 
+const draftPrefix = 'form-cad-draft:'
 const wideLayout = window.matchMedia('(min-width: 760px) and (min-aspect-ratio: 2/3)')
 
 function App() {
@@ -86,16 +87,36 @@ function App() {
   const [selectedModelId, setSelectedModelId] = useState<string | null>(() => {
     try { return sessionStorage.getItem('form-cad-project') } catch { return null }
   })
+  // Store each draft separately so simultaneous tabs cannot replace each other's lists.
   const [newProjects, setNewProjects] = useState<Record<string, string>>(() => {
-    try { return JSON.parse(sessionStorage.getItem('form-cad-drafts') || '{}') ?? {} }
-    catch { return {} }
+    const drafts: Record<string, string> = {}
+    try {
+      Object.assign(drafts, JSON.parse(sessionStorage.getItem('form-cad-drafts') || '{}'))
+      for (const key of Object.keys(localStorage)) {
+        if (key.startsWith(draftPrefix)) drafts[key.slice(draftPrefix.length)] = localStorage.getItem(key) || 'New model'
+      }
+    } catch { /* Storage is optional. */ }
+    return drafts
   })
+  function rememberDraft(id: string, title: string) {
+    setNewProjects(current => ({ ...current, [id]: title }))
+    try { localStorage.setItem(draftPrefix + id, title) } catch { /* Keep it in memory. */ }
+  }
   useEffect(() => {
     try {
       if (selectedModelId) sessionStorage.setItem('form-cad-project', selectedModelId)
-      sessionStorage.setItem('form-cad-drafts', JSON.stringify(newProjects))
     } catch { /* Keep working in memory if storage is unavailable. */ }
-  }, [selectedModelId, newProjects])
+  }, [selectedModelId])
+  useEffect(() => {
+    const syncDraft = (event: StorageEvent) => {
+      if (!event.key?.startsWith(draftPrefix) || !event.newValue) return
+      const id = event.key.slice(draftPrefix.length)
+      const title = event.newValue
+      setNewProjects(current => ({ ...current, [id]: title }))
+    }
+    window.addEventListener('storage', syncDraft)
+    return () => window.removeEventListener('storage', syncDraft)
+  }, [])
   const [sheet, setSheet] = useState<'library' | 'account' | 'share' | 'parts' | null>(null)
   const [wide, setWide] = useState(wideLayout.matches)
   const [sidebar, setSidebar] = useState(() => {
@@ -196,28 +217,40 @@ function App() {
     const viewport = window.visualViewport
     if (!viewport) return
 
+    const root = document.documentElement
     const updateKeyboardInset = () => {
-      const coveredHeight = window.innerHeight - viewport.height - viewport.offsetTop
-      // Folding the display can temporarily report a zero-height viewport.
-      const keyboardInset = viewport.height > 0 && coveredHeight > 120 ? coveredHeight : 0
-      document.documentElement.style.setProperty('--keyboard-inset', `${Math.max(0, Math.ceil(keyboardInset))}px`)
+      // Page zoom on a folded display can make 16 CSS pixels smaller than
+      // 16 screen points. Size the field before focus so WebKit needn't zoom.
+      const editing = document.activeElement?.matches('textarea, input, [contenteditable=true]')
+      if (!editing) {
+        const screenWidth = window.screen.width || window.innerWidth
+        const ratio = Math.max(1, window.innerWidth / screenWidth, 1 / (viewport.scale || 1))
+        root.style.setProperty('--typing-size', Math.ceil(17 * Math.min(2, ratio)) + 'px')
+      }
+      const keyboard = editing && viewport.height > 0 && window.innerHeight - viewport.height > 60
+      const top = keyboard ? Math.max(0, viewport.offsetTop) : 0
+      const bottom = keyboard ? Math.max(0, window.innerHeight - viewport.height - top) : 0
+      root.style.setProperty('--keyboard-top', Math.round(top) + 'px')
+      root.style.setProperty('--keyboard-inset', Math.ceil(bottom) + 'px')
     }
-    const resetKeyboardInset = () => document.documentElement.style.setProperty('--keyboard-inset', '0px')
-
     updateKeyboardInset()
     viewport.addEventListener('resize', updateKeyboardInset)
     viewport.addEventListener('scroll', updateKeyboardInset)
     window.addEventListener('resize', updateKeyboardInset)
+    document.addEventListener('focusin', updateKeyboardInset)
+    document.addEventListener('focusout', updateKeyboardInset)
     return () => {
       viewport.removeEventListener('resize', updateKeyboardInset)
       viewport.removeEventListener('scroll', updateKeyboardInset)
       window.removeEventListener('resize', updateKeyboardInset)
-      resetKeyboardInset()
+      document.removeEventListener('focusin', updateKeyboardInset)
+      document.removeEventListener('focusout', updateKeyboardInset)
+      for (const key of ['--typing-size', '--keyboard-inset', '--keyboard-top']) root.style.removeProperty(key)
     }
   }, [])
 
   useEffect(() => {
-    if (!cameraMenuOpen && !contextMenu) return
+    if (!cameraMenuOpen && !contextMenu && selectionMode !== 'move') return
     const closeOutside = (event: PointerEvent) => {
       const target = event.target as Node
       if (cameraMenuOpen && !cameraMenuRef.current?.contains(target)) setCameraMenuOpen(false)
@@ -225,6 +258,7 @@ function App() {
     }
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        if (selectionMode === 'move' && !cameraMenuOpen && !contextMenu) setSelectionMode('body')
         setCameraMenuOpen(false)
         setContextMenu(null)
       }
@@ -235,7 +269,7 @@ function App() {
       document.removeEventListener('pointerdown', closeOutside)
       document.removeEventListener('keydown', closeOnEscape)
     }
-  }, [cameraMenuOpen, contextMenu])
+  }, [cameraMenuOpen, contextMenu, selectionMode])
 
   useEffect(() => {
     let active = true
@@ -453,7 +487,7 @@ function App() {
       ...selection,
       selections,
       left: Math.max(8, Math.min(selection.x, window.innerWidth - 238)),
-      top: Math.max(8, Math.min(selection.y, window.innerHeight - 402)),
+      top: Math.max(8, Math.min(selection.y, window.innerHeight - 444)),
     })
   }
 
@@ -532,7 +566,7 @@ function App() {
     const sent = await connection.act('send', { text: agentRequest, context, selection: labels, photos })
     if (sent && selectedModelId) {
       if (creating && projectTitle?.startsWith('New model ') && agentRequest.trim()) {
-        setNewProjects(current => ({ ...current, [selectedModelId]: agentRequest.trim().split('\n')[0].slice(0, 60) }))
+        rememberDraft(selectedModelId, agentRequest.trim().split('\n')[0].slice(0, 60))
       }
       if (version === selectionVersion.current) {
         selectViewport(null, null)
@@ -579,6 +613,9 @@ function App() {
                 selectViewport(selectedId, null)
               }}><Box size={14} />Body</button>
               <button type="button" disabled={currentManifest?.meshOnly} className={selectionMode === 'face' ? 'active' : ''} aria-pressed={selectionMode === 'face'} onClick={() => setSelectionMode('face')}><Circle size={13} />Face</button>
+              <button type="button" className={selectionMode === 'move' ? 'active move-toggle' : 'move-toggle'}
+                disabled={!currentManifest} aria-label="Move parts" title="Move parts in preview only" aria-pressed={selectionMode === 'move'}
+                onClick={() => setSelectionMode(selectionMode === 'move' ? 'body' : 'move')}><Move size={15}/><span>Move</span></button>
             </div>
             <div className="view-tools">
               <button className="tool-button" type="button" aria-label="Parts and dimensions" onClick={() => setSheet('parts')}><Layers size={18}/></button>
@@ -616,6 +653,7 @@ function App() {
                 selectedFaceId={selectedFaceId}
                 selectedItems={selectedItems}
                 selectionMode={selectionMode}
+                onFinishMove={() => setSelectionMode('body')}
                 fitRequest={fitRequest}
                 cameraView={cameraView}
                 showGrid={showGrid}
@@ -628,7 +666,7 @@ function App() {
             ) : <div className="preview-empty"><Box size={46} strokeWidth={1.3}/><strong>{creating ? 'Start with an idea' : 'Your workspace'}</strong>
               <span>{creating ? 'Describe your part below. Its preview will appear here.' : 'Open Models to pick a design or import a file.'}</span></div>}
 
-            {currentManifest && (
+            {currentManifest && selectionMode !== 'move' && (
               <div className="viewport-dimensions" aria-label="Model dimensions">
                 <button className="measure-chip" onClick={() => setSheet('parts')}>{size?.map(n => Number(n.toFixed(1))).join(' × ')} mm</button>
                 {pinnedDimensions.length > 0 && (
@@ -658,6 +696,10 @@ function App() {
             {contextMenu && (
               <div className="selection-context-menu" role="menu" aria-label="Selected geometry actions" style={{ left: contextMenu.left, top: contextMenu.top }}>
                 <div className="context-heading">{contextMenu.selections.length > 1 ? `${contextMenu.selections.length} SELECTED ITEMS` : contextMenu.faceId ? 'SELECTED FACE' : 'SELECTED BODY'}</div>
+                <button type="button" role="menuitem" onClick={() => {
+                  setContextMenu(null)
+                  setSelectionMode('move')
+                }}><Move size={16}/>Move in preview</button>
                 <button type="button" role="menuitem" onClick={() => toggleBody(contextMenu.featureId)}><EyeOff size={16}/>Hide body</button>
                 {currentManifest && currentManifest.features.length > 1 && <button type="button" role="menuitem" onClick={() => {
                   changeVisibility(new Set(currentManifest.features.map(part => part.id).filter(id => id !== contextMenu.featureId)), true)
@@ -698,7 +740,7 @@ function App() {
             <div className="library-actions">
               <button className="primary" onClick={() => {
                 const id = 'design-' + crypto.getRandomValues(new Uint32Array(1))[0].toString(36)
-                setNewProjects(current => ({ ...current, [id]: 'New model ' + (Object.keys(current).length + 1) }))
+                rememberDraft(id, 'New model ' + (Object.keys(newProjects).length + 1))
                 selectModel(id)
                 setExpanded(true)
               }}><Plus size={19}/>New model</button>
@@ -707,7 +749,7 @@ function App() {
             <p className="help">Import STEP, STP or STL files up to 32 MB.</p>
             <div className="rows">
               {pendingProjects.map(id => <button key={id} onClick={() => {
-                if (!newProjects[id]) setNewProjects(current => ({ ...current, [id]: id }))
+                if (!newProjects[id]) rememberDraft(id, id)
                 selectModel(id)
                 setExpanded(true)
               }}>
