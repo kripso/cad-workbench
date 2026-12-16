@@ -1,5 +1,11 @@
+import { photoName } from './chat-photos.mjs'
+import { homedir } from 'node:os'
+import { createCodex } from './codex.mjs'
+import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { promisify } from 'node:util'
 import { createReadStream } from 'node:fs'
-import { access, readFile, rename, stat, writeFile } from 'node:fs/promises'
+import { access, mkdir, rm, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -78,7 +84,6 @@ function startShell() {
   })
 }
 
-startShell()
 
 async function serveFile(request, response, root, pathname) {
   let decoded
@@ -169,8 +174,105 @@ async function serveAppearance(request, response, modelId) {
   }
 }
 
+const runImport = promisify(execFile)
+const maxUpload = 32 * 1024 * 1024
+let importing = false
+
+async function importModel(request, response, filename) {
+  const reply = (status, error) => appearanceReply(response, status, { error })
+  if (request.method !== 'POST') return reply(405, 'Use POST')
+  if (!allowedOrigin || request.headers.origin !== allowedOrigin) return reply(403, 'Forbidden origin')
+  if (importing) return reply(409, 'Another import is running. Try again shortly.')
+  const ext = path.extname(filename).toLowerCase()
+  if (!['.step', '.stp', '.stl'].includes(ext)) return reply(400, 'Choose a STEP or STL file.')
+  const format = ext === '.stl' ? 'stl' : 'step'
+  const slug = path.parse(filename).name.toLowerCase().slice(0, 60).replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+  const id = (slug || 'import') + '-' + randomUUID().slice(0, 12).replace('-', '')
+  const directory = path.join(workspaceDir, 'imports')
+  const original = path.join(directory, id + '.' + format)
+  importing = true
+  let saved = false
+  try {
+    let size = 0
+    const chunks = []
+    for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+      size += chunk.length
+      if (size > maxUpload) {
+        request.resume()
+        return reply(413, 'Files must be 32 MB or smaller.')
+      }
+      chunks.push(chunk)
+    }
+    if (!size) return reply(400, 'The file is empty.')
+    await mkdir(directory, { recursive: true })
+    await writeFile(original, Buffer.concat(chunks), { flag: 'wx' })
+    saved = true
+    await runImport(path.join(workspaceDir, '.venv/bin/python'), ['-m', 'cad_cli.import_file', id, format],
+      { cwd: workspaceDir, timeout: 120000, killSignal: 'SIGKILL' })
+    appearanceReply(response, 201, { id })
+  } catch (error) {
+    console.error('CAD import failed', error.message.slice(-500))
+    if (saved) {
+      await Promise.all([original, path.join(workspaceDir, 'models', id + '.py'),
+        path.join(generatedDir, 'models', id)].map(file => rm(file, { recursive: true, force: true }).catch(console.error)))
+    }
+    reply(422, error.killed ? 'Import timed out. Try a smaller model.' :
+      'Could not read the file. Choose a solid STEP or a valid STL mesh.')
+  } finally {
+    importing = false
+  }
+}
+
+const codex = createCodex(workspaceDir)
+async function serveCodex(request, response) {
+  const fail = (status, error) => appearanceReply(response, status, { error })
+  if (request.method !== 'POST' || !allowedOrigin || request.headers.origin !== allowedOrigin) {
+    return fail(403, 'Use the private workbench to connect to Codex.')
+  }
+  if (request.headers['content-type'] !== 'application/json') return fail(415, 'Expected JSON.')
+  let body = ''
+  request.setEncoding('utf8')
+  for await (const chunk of request) {
+    body += chunk
+    if (body.length > 8200000) return fail(413, 'Remove a photo and try again.')
+  }
+  let data
+  try { data = JSON.parse(body) } catch { return fail(400, 'Invalid request.') }
+  if (!['status', 'login', 'logout', 'cancelLogin', 'send', 'stop', 'clear', 'saveSkill', 'deleteSkill'].includes(data?.action)) {
+    return fail(400, 'Unknown action.')
+  }
+  try {
+    appearanceReply(response, 200, await codex.action(data))
+  } catch (error) {
+    fail(400, error.message.slice(0, 360))
+  }
+}
+
 const server = createServer(async (request, response) => {
   const requestUrl = new URL(request.url ?? '/', 'https://cad-workbench.invalid')
+  if (requestUrl.pathname.startsWith('/api/chat-photos/')) {
+    const name = requestUrl.pathname.slice('/api/chat-photos/'.length)
+    if (request.method !== 'GET' || !photoName.test(name) ||
+        (request.headers['sec-fetch-site'] && request.headers['sec-fetch-site'] !== 'same-origin')) {
+      response.writeHead(404).end()
+      return
+    }
+    try {
+      const photo = await readFile(path.join(homedir(), '.form-cad', 'photos', name))
+      response.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, no-store',
+        'Cross-Origin-Resource-Policy': 'same-origin', 'X-Content-Type-Options': 'nosniff' })
+      response.end(photo)
+    } catch { response.writeHead(404).end() }
+    return
+  }
+  if (requestUrl.pathname === '/api/codex') {
+    await serveCodex(request, response).catch(() => response.destroy())
+    return
+  }
+  if (requestUrl.pathname === '/api/import') {
+    await importModel(request, response, requestUrl.searchParams.get('name') ?? '')
+    return
+  }
   const appearanceRoute = /^\/api\/models\/([a-z0-9]+(?:-[a-z0-9]+)*)\/appearance$/.exec(requestUrl.pathname)
   if (appearanceRoute) { await serveAppearance(request, response, appearanceRoute[1]); return }
   if (requestUrl.pathname === '/api/healthz') {
@@ -210,6 +312,7 @@ server.on('upgrade', (request, socket, head) => {
 })
 
 sockets.on('connection', (client) => {
+  if (!shell) startShell()
   clients.add(client)
   client.send(JSON.stringify({ type: 'status', connected: Boolean(shell) }))
   if (outputHistory) client.send(JSON.stringify({ type: 'output', data: outputHistory }))
@@ -241,6 +344,7 @@ server.listen(port, '0.0.0.0', () => {
 
 function shutdown() {
   shuttingDown = true
+  codex.close()
   shell?.kill()
   for (const client of clients) client.close(1001, 'Server shutting down')
   server.close(() => process.exit(0))

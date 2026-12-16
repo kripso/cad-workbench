@@ -3,7 +3,11 @@ name = "form-cad"
 version = "0.1.0"
 description = "Provider-neutral, agent-driven CAD workbench"
 requires-python = ">=3.14,<3.15"
-dependencies = ["build123d==0.13.0"]
+dependencies = [
+    "build123d==0.13.0",
+    "numpy>=2",
+    "pillow>=12",
+]
 
 [project.scripts]
 cad = "cad_cli.cli:main"

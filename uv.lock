@@ -256,10 +256,16 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "build123d" },
+    { name = "numpy" },
+    { name = "pillow" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "build123d", specifier = "==0.13.0" }]
+requires-dist = [
+    { name = "build123d", specifier = "==0.13.0" },
+    { name = "numpy", specifier = ">=2" },
+    { name = "pillow", specifier = ">=12" },
+]
 
 [[package]]
 name = "idna"
