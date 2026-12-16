@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { createCodex, latestModels } from '../codex.mjs'
@@ -8,13 +9,19 @@ import { createCodex, latestModels } from '../codex.mjs'
 // A local protocol peer. It never uses an account, credentials or network.
 const peer = `#!/usr/bin/env node
 import { createInterface } from 'node:readline'
-let catalogReads = 0, threads = 0
+let catalogReads = 0, threads = 0, viewCount = 0
 const send = data => console.log(JSON.stringify(data))
 for await (const line of createInterface({input:process.stdin})) {
   const {id,method,params} = JSON.parse(line)
   if (id == null) continue
   const reply = result => send({id,result})
   const signal = (method,params) => send({method,params})
+  if (id === 900) {
+    signal('item/completed',{threadId:'thread-1',item:{type:'agentMessage',text:'Render images '+viewCount}})
+    signal('turn/completed',{threadId:'thread-1',turn:{status:'completed',id:'xyz'}})
+    viewCount = 0
+    continue
+  }
   switch(method) {
     case 'model/list':
       if (params.includeHidden !== false) process.exit(1)
@@ -27,7 +34,26 @@ for await (const line of createInterface({input:process.stdin})) {
     case 'thread/resume':
       if (params.sandbox !== 'workspace-write' || params.approvalPolicy !== 'never') process.exit(1)
       reply({thread:{id:params.threadId || 'thread-' + (++threads)}}); break
+    case 'turn/steer':
+      if (params.expectedTurnId !== 'xyz' || params.threadId !== 'thread-1') process.exit(1)
+      viewCount = params.input.filter(i => i.type === 'image' && i.url.startsWith('data:image/png;base64,')).length
+      reply({turnId:'xyz'}); break
     case 'turn/start':
+      if (params.input[0].text.endsWith('first attempt') || (params.threadId === 'thread-1' && params.input[0].text.endsWith('retry'))) {
+        send({id,error:{message:'First turn failed'}})
+        break
+      }
+      if (params.input[0].text.endsWith('inspect views')) {
+        reply({turn:{id:'xyz'}})
+        send({method:'item/tool/call',id:900,params:{threadId:params.threadId,turnId:'xyz',tool:'cad_python',arguments:{code:'render'}}})
+        break
+      }
+      if (params.input[0].text.endsWith('initial views')) {
+        reply({turn:{id:'xyz'}})
+        signal('item/completed',{threadId:params.threadId,item:{type:'agentMessage',text:'Input images '+params.input.filter(i=>i.type==='image').length}})
+        signal('turn/completed',{threadId:params.threadId,turn:{status:'completed',id:'xyz'}})
+        break
+      }
       if (params.input[0].text.endsWith('check attachments')) {
         const [request, photo] = params.input
         if (!request.text.includes('Prefer flat bases') || request.text.includes('Only for rack') ||
@@ -188,4 +214,66 @@ test('sends scoped preferences and images, then keeps small attachment records a
   await request('deleteSkill', { skill: edited.skills.find(item => item.id === original.id) })
   assert.equal((await request('clear')).skills.length, 2)
   assert.deepEqual(await readdir(directory), [])
+})
+
+test('vision inputs follow the matching model revision, including renders inside a turn', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'form-vision-'))
+  const binary = path.join(home, 'peer.mjs')
+  await writeFile(binary, peer, { mode: 0o700 })
+  async function publish(modelId, revision) {
+    const folder = path.join(home, 'public/generated/models', modelId)
+    await mkdir(folder, { recursive: true })
+    const views = {}
+    for (const name of ['front', 'top', 'iso']) {
+      const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M/wHwAF/gL+XwZZVwAAAABJRU5ErkJggg==', 'base64')
+      await writeFile(path.join(folder, name + '.png'), png)
+      views[name] = { sha256: createHash('sha256').update(png).digest('hex') }
+    }
+    await writeFile(path.join(folder, 'manifest.json'), JSON.stringify({ modelId, revision, views }))
+  }
+  let target = 'other'
+  const server = createCodex(home, home, binary, async () => {
+    await publish(target, '2')
+    return { success: true, contentItems: [] }
+  })
+  t.after(async () => {
+    await server.close()
+    await rm(home, { recursive: true, force: true })
+  })
+  async function send(text) {
+    const model = 'bracket'
+    let chat = await server.action({ model, action: 'send', text, context: 'assembly' })
+    for (let i = 0; i < 80 && chat.progress; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+      chat = await server.action({ model, action: 'status' })
+    }
+    assert.equal(chat.progress, null)
+    return chat.messages.at(-1).text
+  }
+  await publish('bracket', '1')
+  assert.equal(await send('initial views'), 'Input images 3')
+  assert.equal(await send('initial views'), 'Input images 0')
+  assert.equal(await send('inspect views'), 'Render images 0')
+  target = 'bracket'
+  assert.equal(await send('inspect views'), 'Render images 3')
+  assert.equal(await send('inspect views'), 'Render images 0')
+  await publish('bracket', '3')
+  await rm(path.join(home, 'public/generated/models/bracket/top.png'))
+  assert.equal(await send('initial views'), 'Input images 0')
+})
+
+test('retry starts a fresh thread when the first turn fails', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'form-cad-'))
+  const binary = path.join(home, 'peer.mjs')
+  await writeFile(binary, peer, { mode: 0o700 })
+  const server = createCodex(home, home, binary)
+  t.after(async () => {
+    await server.close()
+    await rm(home, { recursive: true, force: true })
+  })
+  const send = text => server.action({ model: 'drawer', action: 'send', text, context: 'body' })
+  await assert.rejects(send('first attempt'), /First turn failed/)
+  const chat = await send('retry')
+  assert.deepEqual(chat.messages.map(m => m.text), ['retry'])
+  assert.ok(chat.progress)
 })

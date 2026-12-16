@@ -1,3 +1,4 @@
+import { readViews, viewInput } from './cad-views.mjs'
 import { storePhotos, removePhotos } from './chat-photos.mjs'
 import { eligibleSkills, skillContext, skillReply, skillStore } from './workbench-skills.mjs'
 import { bundled, checkRelease } from './codex-release.mjs'
@@ -15,6 +16,9 @@ Work only on the specified model and its generated outputs. Preserve unrelated w
 Use build123d solids and the project CADModel and CADFeature API. Use mm. For an edit, run
 uv run --offline --no-sync cad validate MODEL and uv run --offline --no-sync cad render MODEL.
 Report failures honestly. Do not edit the app, install packages, use network services or modify git.
+Inspect the front, top and isometric assembly images supplied with the request or after a render.
+After rendering, check the new views against the request for obvious missing features, alignment and clearance issues. Correct and re-render if needed.
+Use CAD measurements for exact dimensions and internal geometry. If views are unavailable, say so instead of claiming visual verification.
 Use photos as visual references. Never infer exact dimensions from a photo alone.
 If the request is a question, answer it without editing. Ask for missing critical dimensions when needed.`
 
@@ -23,7 +27,7 @@ If the request is a question, answer it without editing. Ask for missing critica
 export function latestModels(items) {
   const families = new Map()
   for (const item of items) {
-    if (item.hidden) continue
+    if (item.hidden || (item.inputModalities && !item.inputModalities.includes('image'))) continue
     const id = item.model
     const version = /^gpt-(\d+)(?:\.(\d+))?(-.*)?$/.exec(id)
     const family = version ? 'gpt' + (version[3] || '') : id
@@ -40,7 +44,7 @@ export function latestModels(items) {
 
 // One private workspace, one signed-in Codex account. Only expose CAD actions
 // to the browser. OAuth credentials and the JSON-RPC transport stay on the host.
-export function createCodex(workspace, home = homedir(), binary = bundled) {
+export function createCodex(workspace, home = homedir(), binary = bundled, runCad = executeCad) {
   const directory = path.join(home, '.form-cad')
   const chats = new Map()
   const pending = new Map()
@@ -80,7 +84,7 @@ export function createCodex(workspace, home = homedir(), binary = bundled) {
   function save(chat) {
     const file = path.join(directory, chat.model + '.json')
     const expired = chat.messages.splice(0, Math.max(0, chat.messages.length - 80))
-    const body = JSON.stringify({ threadId: chat.threadId, messages: chat.messages })
+    const body = JSON.stringify({ threadId: chat.threadId, messages: chat.messages, seenRevision: chat.seenRevision })
     writes = writes.then(async () => {
       await mkdir(directory, { recursive: true, mode: 0o700 })
       await writeFile(file + '.tmp', body, { mode: 0o600 })
@@ -128,7 +132,24 @@ export function createCodex(workspace, home = homedir(), binary = bundled) {
     }
     const code = params.arguments?.code
     chat.progress = /render/.test(code) ? 'Rendering preview' : /validate/.test(code) ? 'Checking geometry' : 'Working on the model'
-    const result = await executeCad(workspace, code, chat.controller.signal)
+    const result = await runCad(workspace, code, chat.controller.signal)
+    if (result.success && !chat.controller.signal.aborted) {
+      const snapshot = await readViews(workspace, chat.model, chat.seenRevision)
+      if (snapshot && chat === activeThread(params.threadId) && !chat.controller.signal.aborted) {
+        chat.progress = 'Inspecting model views'
+        // Code mode can discard image items in a tool result. Deliver them
+        // as vision input before unblocking the model, scoped to this turn.
+        try {
+          await rpc('turn/steer', {
+            threadId: params.threadId, expectedTurnId: params.turnId,
+            input: [{ type: 'text', text: 'Fresh render of ' + chat.model + '. Inspect these views against the original request, then continue.' }, ...viewInput(snapshot)],
+          })
+          chat.seenRevision = snapshot.revision
+        } catch {
+          result.contentItems.push({ type: 'inputText', text: 'The render completed but its images were not delivered. Do not claim visual verification.' })
+        }
+      }
+    }
     if (child === session) send({ id, result })
   }
 
@@ -250,6 +271,7 @@ export function createCodex(workspace, home = homedir(), binary = bundled) {
     chat.progress = 'Preparing model'
     chat.error = chat.partial = ''
     chat.turnId = null
+    const previousThread = chat.threadId
     chat.controller = new AbortController()
     try {
       if (!chat.loaded) {
@@ -261,15 +283,20 @@ export function createCodex(workspace, home = homedir(), binary = bundled) {
         chat.loaded = true
       }
       const input = [{ type: 'text', text: 'Model ID: ' + chat.model + '\n' + context + '\n' + skillContext(chat.skills) + '\nUser request: ' + (text || 'Inspect the attached reference photos and ask what I want to do before editing.') }]
+      const snapshot = await readViews(workspace, chat.model, chat.seenRevision)
+      if (snapshot) input.push(...viewInput(snapshot))
       for (const url of photos) input.push({ type: 'image', url })
       chat.messages.push(message)
       chat.progress = 'Thinking'
       const { turn } = await rpc('turn/start', { threadId: chat.threadId, model: codexModel, environments: [], input })
       chat.turnId = turn.id
+      if (snapshot) chat.seenRevision = snapshot.revision
       save(chat)
     } catch (error) {
       await removePhotos(directory, [message])
       if (chat.messages.at(-1) === message) chat.messages.pop()
+      // Codex cannot resume an empty thread after its first turn failed.
+      chat.threadId = previousThread
       chat.loaded = false
       active.delete(chat)
       throw error
@@ -326,6 +353,7 @@ export function createCodex(workspace, home = homedir(), binary = bundled) {
           await rpc('turn/interrupt', { threadId: chat.threadId, turnId: chat.turnId })
         } else if (action === 'clear' && !active.has(chat)) {
           chat.threadId = null
+          chat.seenRevision = null
           chat.loaded = false
           await removePhotos(directory, chat.messages)
           chat.messages = []

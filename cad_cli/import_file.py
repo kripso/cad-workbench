@@ -10,9 +10,14 @@ import time
 
 from OCP.RWStl import RWStl
 
+from .views import render_views
+
 
 def read_mesh(path):
-    mesh = RWStl.ReadFile_s(str(path))
+    return _mesh_bounds(RWStl.ReadFile_s(str(path)))
+
+
+def _mesh_bounds(mesh):
     if not mesh or not mesh.NbTriangles():
         raise ValueError("No STL triangles")
     low, high = [math.inf] * 3, [-math.inf] * 3
@@ -26,7 +31,8 @@ def read_mesh(path):
 
 
 def render_mesh(source, target, root):
-    bounds = read_mesh(source.path)
+    mesh = RWStl.ReadFile_s(str(source.path))
+    bounds = _mesh_bounds(mesh)
     name = source.id.rsplit("-", 1)[0].replace("-", " ").title()
     feature = dict(id="mesh", name=name, kind="STL mesh · assumed mm", color="#89a8b8",
                    bounds=bounds, volume=None, solidCount=0, faceCount=0,
@@ -39,8 +45,9 @@ def render_mesh(source, target, root):
     with tempfile.TemporaryDirectory(dir=target) as folder:
         staged = Path(folder)
         shutil.copyfile(source.path, staged / "model.stl")
+        render_views(staged, metadata, mesh)
         (staged / "manifest.json").write_text(json.dumps(metadata))
-        for filename in ("model.stl", "manifest.json"):
+        for filename in ("model.stl", *(f"{name}.png" for name in metadata["views"]), "manifest.json"):
             (staged / filename).replace(target / filename)
     return metadata
 

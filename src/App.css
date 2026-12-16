@@ -17,6 +17,8 @@
   --mint: #8ed9bd;
   --mono: 'DM Mono', ui-monospace, monospace;
   --keyboard-inset: 0px;
+  --keyboard-top: 0px;
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
   --safe-left: env(safe-area-inset-left, 0px);
   --safe-right: env(safe-area-inset-right, 0px);
   --safe-top: env(safe-area-inset-top, 0px);
@@ -42,7 +44,7 @@ button:focus-visible, textarea:focus-visible, a:focus-visible { outline: 2px sol
 
 .app-viewport {
   position: fixed;
-  inset: var(--header-inset) var(--safe-right) calc(env(safe-area-inset-bottom, 0px) + var(--keyboard-inset)) var(--safe-left);
+  inset: var(--header-inset) var(--safe-right) var(--safe-bottom) var(--safe-left);
   overflow: hidden;
   background: #141a1b;
 }
@@ -319,6 +321,7 @@ svg { flex-shrink: 0; stroke-width: 1.8; }
 @media (pointer: coarse) and (min-width: 1500px) {
   .studio:not(.with-phone-chat) { grid-template-rows: 94.5px minmax(0, 1fr); }
   .sidebar-divider { width: 68px; }
+  .codex-panel { --chat-scale: 1.75; }
   .studio-bar, .codex-panel, .viewport-toolbar, .preview-offline, .viewport-dimensions, .sheet { zoom: 1.75; }
   .chat-welcome h3 { font-size: 20px; }
 }
@@ -405,4 +408,56 @@ svg { flex-shrink: 0; stroke-width: 1.8; }
 @media (pointer: coarse) and (min-width: 1500px) {
   .body-eye { width: 76px; height: 76px; }
   .body-eye svg { width: 33px; height: 33px; }
+}
+
+/* Resize the chat scroll area independently from the camera. */
+.codex-panel:focus-within {
+  margin-top: calc(var(--keyboard-top) / var(--chat-scale, 1));
+  margin-bottom: max(0px, calc((var(--keyboard-inset) - var(--safe-bottom)) / var(--chat-scale, 1)));
+}
+.studio:not(:has(.codex-panel :focus)) { bottom: max(var(--safe-bottom), var(--keyboard-inset)); }
+@media (pointer: coarse) {
+  .composer textarea, .skills-pane textarea, .custom-color input, .pinned-dimension-row input, .model-picker select {
+    font-size: max(17px, calc(var(--typing-size, 17px) / var(--chat-scale, 1)));
+    line-height: 1.35;
+  }
+}
+
+.moving canvas { cursor: grab; }
+.moving canvas:active { cursor: grabbing; }
+.moving .edge-dimension { pointer-events: none; }
+.move-bar {
+  position: absolute;
+  z-index: 4;
+  bottom: 10px;
+  left: 50%;
+  width: max-content;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100% - 16px);
+  padding: 4px 5px 4px 15px;
+  border: var(--border);
+  border-radius: 24px;
+  background: #1b2729f5;
+  box-shadow: 0 3px 12px #0004;
+  color: var(--light);
+  font-size: 13px;
+}
+.move-bar button { min-height: 38px; border-radius: 19px; display: flex; align-items: center; gap: 6px; padding: 0 10px; white-space: nowrap; color: var(--mint); font-weight: 600; }
+.move-bar .move-done { background: var(--mint); color: #0c2620; padding: 0 14px; }
+.move-bar.compact { left: auto; right: 12px; transform: none; padding: 0 3px; }
+@container viewer (max-width: 525px) {
+  .mode-switch button { padding: 0 10px; }
+  .mode-switch svg { display: none; }
+}
+@container viewer (max-width: 375px) {
+  .mode-switch button { padding: 0 7px; }
+  .tool-button { width: 35px; }
+  .mode-switch .move-toggle svg { display: block; }
+  .move-toggle span { display: none; }
+}
+@media (pointer: coarse) and (min-width: 1500px) {
+  .move-bar { zoom: 1.75; }
 }
