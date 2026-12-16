@@ -23,7 +23,7 @@ MODELS_DIR = ROOT / "models"
 GENERATED_DIR = ROOT / "public" / "generated"
 PREVIEW_MODELS_DIR = GENERATED_DIR / "models"
 CATALOG_FILE = GENERATED_DIR / "catalog.json"
-DEFAULT_MODEL_ID = "linkage-bracket"
+DEFAULT_MODEL_ID = "tall-shoe-rack"
 
 
 @dataclass(frozen=True)
@@ -38,6 +38,10 @@ def _discover_models() -> list[ModelSource]:
         for path in MODELS_DIR.glob("*.py")
         if path.name != "__init__.py" and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", path.stem)
     ]
+    # An agent can replace a mesh preview by creating its matching Python model.
+    python_ids = {source.id for source in sources}
+    sources.extend(ModelSource(path.stem, path) for path in (ROOT / "imports").glob("*.stl")
+                   if path.stem not in python_ids and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", path.stem))
     return sorted(sources, key=lambda source: source.id)
 
 
@@ -216,6 +220,17 @@ def _commit_files(model_id: str, staged: Path, files: list[Path]) -> None:
 
 
 def _write_catalog(active_model_id: str) -> dict:
+    # Serialize the short read/replace step so concurrent renders don't
+    # overwrite one another's revisions. Geometry work stays parallel.
+    GENERATED_DIR.mkdir(parents=True, exist_ok=True)
+    with (GENERATED_DIR / ".catalog.lock").open("a") as lock:
+        if os.name == "posix":
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        return _publish_catalog(active_model_id)
+
+
+def _publish_catalog(active_model_id: str) -> dict:
     sources = _discover_models()
     models = []
     for source in sources:
@@ -234,14 +249,19 @@ def _write_catalog(active_model_id: str) -> dict:
     if active_model_id not in rendered_ids:
         active_model_id = next((model["id"] for model in models if model["rendered"]), models[0]["id"] if models else "")
     catalog = {"activeModelId": active_model_id, "models": models}
-    GENERATED_DIR.mkdir(parents=True, exist_ok=True)
-    temporary_catalog = GENERATED_DIR / "catalog.json.tmp"
+    temporary_catalog = GENERATED_DIR / f"catalog-{os.getpid()}.tmp"
     temporary_catalog.write_text(json.dumps(catalog, indent=2) + "\n", encoding="utf-8")
     os.replace(temporary_catalog, CATALOG_FILE)
     return catalog
 
 
 def render_model(source: ModelSource, *, update_catalog: bool = True) -> dict:
+    if source.path.suffix == ".stl":
+        from .import_file import render_mesh
+        metadata = render_mesh(source, PREVIEW_MODELS_DIR / source.id, ROOT)
+        if update_catalog:
+            _write_catalog(source.id)
+        return metadata
     model = _build_model(source)
     assembly = _assembly(model)
     if not assembly.is_valid:
@@ -290,6 +310,9 @@ def render_model(source: ModelSource, *, update_catalog: bool = True) -> dict:
 
 
 def _print_manifest(metadata: dict) -> None:
+    if metadata.get("meshOnly"):
+        print(f"{metadata['name']} · STL reference mesh · assumed mm")
+        return
     sizes = " × ".join(f"{value:.2f}" for value in metadata["bounds"]["size"])
     print(f"{metadata['name']} · {len(metadata['features'])} features · {metadata['faceCount']} BREP faces · {metadata['solidCount']} solids")
     print(f"Bounds: {sizes} {metadata['units']} · Volume: {metadata['volume']:.2f} mm³")
@@ -331,6 +354,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         source = _find_model(getattr(args, "model_id", None))
+        if args.command == "validate" and source.path.suffix == ".stl":
+            from .import_file import read_mesh
+            print("STL mesh bounds (mm)", read_mesh(source.path))
+            return 0
         if args.command == "validate":
             model = _build_model(source)
             compound = _assembly(model)

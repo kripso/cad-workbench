@@ -48,7 +48,12 @@ RUN mkdir -p /workspace/public/generated /home/cad/.local/bin /home/cad/.npm-glo
 
 COPY --from=web-build /app/node_modules /app/node_modules
 COPY --from=web-build /app/dist /app/dist
-COPY server.mjs /app/server.mjs
+# The older binary is used only for the Landlock sandbox, never for model discovery.
+RUN npm install --prefix /opt/cad-sandbox --no-fund --no-audit @openai/codex@0.125.0
+ARG CODEX_VERSION=latest
+RUN npm install --prefix /opt/codex --no-fund --no-audit "@openai/codex@${CODEX_VERSION}" \
+  && /opt/codex/node_modules/.bin/codex --version
+COPY server.mjs codex.mjs codex-release.mjs cad-tool.mjs workbench-skills.mjs chat-photos.mjs /app/
 
 USER ${CAD_UID}:${CAD_GID}
 EXPOSE 8000

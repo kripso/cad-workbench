@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react'
+import { EyeOff } from 'lucide-react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { CSS2DObject, CSS2DRenderer } from 'three/addons/renderers/CSS2DRenderer.js'
@@ -19,6 +20,7 @@ export interface ViewportContext extends GeometrySelection {
 }
 
 export interface PreviewFeature {
+  bounds: { min: number[]; max: number[] }
   id: string
   name: string
   kind: string
@@ -59,6 +61,8 @@ export interface ModelAppearance {
 }
 
 interface ThreeViewportProps {
+  visible: boolean
+  hiddenBodies: ReadonlySet<string>
   features: PreviewFeature[]
   faces: PreviewFace[]
   revision: string
@@ -67,15 +71,28 @@ interface ThreeViewportProps {
   selectedFaceId: string | null
   selectedItems: GeometrySelection[]
   selectionMode: SelectionMode
+  fitRequest: number
   cameraView: CameraView
   showGrid: boolean
+  onHideBody: (id: string) => void
   onSelect: (featureId: string | null, faceId: string | null, additive: boolean) => void
   onContextMenu: (selection: ViewportContext, additive: boolean) => void
   pinnedDimensions: PinnedDimension[]
   onToggleDimension: (faceId: string, edgeId: string) => void
 }
 
-export function ThreeViewport({ features, faces, revision, selectedFeatureId, selectedFaceId, selectedItems, selectionMode, cameraView, showGrid, appearance, onSelect, onContextMenu, pinnedDimensions, onToggleDimension }: ThreeViewportProps) {
+export function ThreeViewport({ visible, onHideBody, hiddenBodies, features, faces, revision, selectedFeatureId, selectedFaceId, selectedItems, selectionMode, fitRequest, cameraView, showGrid, appearance, onSelect, onContextMenu, pinnedDimensions, onToggleDimension }: ThreeViewportProps) {
+  const requestRenderRef = useRef<(() => void) | null>(null)
+  const visibleRef = useRef(visible)
+  const bodyButton = useRef<HTMLButtonElement>(null)
+  const selectedBody = features.find(feature => feature.id === selectedFeatureId && !hiddenBodies.has(feature.id))
+  const selectedBounds = useRef<THREE.Box3 | null>(null)
+  useEffect(() => {
+    selectedBounds.current = selectedBody ? new THREE.Box3(
+      new THREE.Vector3().fromArray(selectedBody.bounds.min),
+      new THREE.Vector3().fromArray(selectedBody.bounds.max),
+    ) : null
+  }, [selectedBody])
   const dimensionGroupRef = useRef<THREE.Group | null>(null)
   const onToggleDimensionRef = useRef(onToggleDimension)
   useEffect(() => { onToggleDimensionRef.current = onToggleDimension }, [onToggleDimension])
@@ -84,6 +101,7 @@ export function ThreeViewport({ features, faces, revision, selectedFeatureId, se
   const onContextMenuRef = useRef(onContextMenu)
   const selectionModeRef = useRef(selectionMode)
   const selectedItemsRef = useRef(selectedItems)
+  const hiddenRef = useRef(hiddenBodies)
   const modelGroupRef = useRef<THREE.Group | null>(null)
   const sceneRef = useRef<THREE.Scene | null>(null)
   const outlineRef = useRef<THREE.Box3Helper[]>([])
@@ -94,8 +112,6 @@ export function ThreeViewport({ features, faces, revision, selectedFeatureId, se
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null)
   const controlsRef = useRef<OrbitControls | null>(null)
   const gridRef = useRef<THREE.GridHelper | null>(null)
-  const centerRef = useRef(new THREE.Vector3())
-  const distanceRef = useRef(100)
   const viewRef = useRef<CameraView>(cameraView)
   const cameraFitKeyRef = useRef('')
   const pointerStartRef = useRef<{ x: number; y: number; button: number; pointerType: string } | null>(null)
@@ -134,7 +150,7 @@ export function ThreeViewport({ features, faces, revision, selectedFeatureId, se
     camera.position.set(115, -135, 95)
     cameraRef.current = camera
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' })
+    const renderer = new THREE.WebGLRenderer({ antialias: true })
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
     renderer.setSize(host.clientWidth, host.clientHeight, false)
     renderer.outputColorSpace = THREE.SRGBColorSpace
@@ -155,7 +171,7 @@ export function ThreeViewport({ features, faces, revision, selectedFeatureId, se
     const controls = new OrbitControls(camera, renderer.domElement)
     controls.target.set(0, 0, 20)
     controls.enableDamping = true
-    controls.dampingFactor = 0.07
+    controls.dampingFactor = 0.18
     controls.minDistance = 3
     controls.maxDistance = 3000
     controls.minPolarAngle = 0.001
@@ -200,7 +216,7 @@ export function ThreeViewport({ features, faces, revision, selectedFeatureId, se
       pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1
       pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1
       raycaster.setFromCamera(pointer, camera)
-      const hit = raycaster.intersectObjects(modelGroup.children, false)[0]
+      const hit = raycaster.intersectObjects(modelGroup.children.filter(mesh => mesh.visible), false)[0]
       if (!hit) return null
       const featureId = String(hit.object.userData.featureId)
       const faceId = selectionModeRef.current === 'face' ? String(hit.object.userData.faceId) : null
@@ -299,19 +315,60 @@ export function ThreeViewport({ features, faces, revision, selectedFeatureId, se
       const width = host.clientWidth
       const height = host.clientHeight
       if (!width || !height) return
+      // Fit against the narrower dimension on a folded phone.
+      const priorScale = Math.min(1, camera.aspect)
       camera.aspect = width / height
+      const scale = priorScale / Math.min(1, camera.aspect)
+      if (cameraFitKeyRef.current && scale !== 1) {
+        camera.position.sub(controls.target).multiplyScalar(scale).add(controls.target)
+        controls.update()
+      }
       camera.updateProjectionMatrix()
       renderer.setSize(width, height, false)
       labels.setSize(width, height)
+      requestRender()
     })
     resizeObserver.observe(host)
 
-    let frame = 0
+    const projection = new THREE.Matrix4()
+    const projected = new THREE.Box3()
+    let frame: number | null = null
+    function requestRender() {
+      if (frame === null && visibleRef.current && !document.hidden) {
+        frame = window.requestAnimationFrame(render)
+      }
+    }
+
+    let lastLeaders = ''
     const render = () => {
+      // Clear first so a damping change during update can queue the next
+      // frame. Once the camera settles, no further frames are requested.
+      frame = null
+      if (!visibleRef.current || document.hidden) return
       controls.update()
       renderer.render(scene, camera)
       labels.render(scene, camera)
       const placed: Array<{ x: number; y: number; width: number; height: number }> = []
+      // Project the whole body even in Face mode. Reserve the button's
+      // rectangle before laying out edge dimensions around the selection.
+      const button = bodyButton.current
+      if (button && selectedBounds.current) {
+        projection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+        projected.copy(selectedBounds.current).applyMatrix4(projection)
+        const w = host.clientWidth, h = host.clientHeight
+        const size = button.offsetWidth
+        const left = (projected.min.x + 1) * w / 2
+        const right = (projected.max.x + 1) * w / 2
+        const top = (1 - projected.max.y) * h / 2
+        const bottom = (1 - projected.min.y) * h / 2
+        // Prefer the outer edge so the button doesn't cover a neighbouring body.
+        const useLeft = left >= size + 16 && (left + right < w || w - right < size + 16)
+        const outside = useLeft ? left - size - 8 : right + 8
+        const x = Math.max(8, Math.min(w - size - 8, outside))
+        const y = Math.max(8, Math.min(h - size - 60, (top + bottom - size) / 2))
+        button.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`
+        placed.push({ x, y, width: size, height: size })
+      }
       const paths: string[] = []
       for (const object of dimensionGroup.children) {
         if (!(object instanceof CSS2DObject)) continue
@@ -334,13 +391,26 @@ export function ThreeViewport({ features, faces, revision, selectedFeatureId, se
         placed.push({ x: x + offset[0] - width / 2, y: y + offset[1] - height / 2, width, height })
         paths.push(`<path d="M ${x} ${y} L ${x + offset[0]} ${y + offset[1]}" />`)
       }
-      leaders.innerHTML = paths.join('')
-      frame = window.requestAnimationFrame(render)
+      const nextLeaders = paths.join('')
+      if (nextLeaders !== lastLeaders) {
+        leaders.innerHTML = nextLeaders
+        lastLeaders = nextLeaders
+      }
     }
-    render()
+    requestRenderRef.current = requestRender
+    controls.addEventListener('change', requestRender)
+    document.addEventListener('visibilitychange', requestRender)
+    window.addEventListener('pageshow', requestRender)
+    renderer.domElement.addEventListener('webglcontextrestored', requestRender)
+    requestRender()
 
     return () => {
-      window.cancelAnimationFrame(frame)
+      requestRenderRef.current = null
+      controls.removeEventListener('change', requestRender)
+      document.removeEventListener('visibilitychange', requestRender)
+      window.removeEventListener('pageshow', requestRender)
+      renderer.domElement.removeEventListener('webglcontextrestored', requestRender)
+      if (frame !== null) window.cancelAnimationFrame(frame)
       resizeObserver.disconnect()
       renderer.domElement.removeEventListener('pointerdown', onPointerDown)
       renderer.domElement.removeEventListener('pointermove', onPointerMove)
@@ -354,6 +424,8 @@ export function ThreeViewport({ features, faces, revision, selectedFeatureId, se
       longPressTimerRef.current = null
       deferredContextTimerRef.current = null
       pendingLongPressRef.current = null
+      grid.dispose()
+      axes.dispose()
       renderer.dispose()
       host.removeChild(renderer.domElement)
       host.removeChild(labels.domElement)
@@ -393,6 +465,7 @@ export function ThreeViewport({ features, faces, revision, selectedFeatureId, se
       }))
     if (items.length === 0) {
       clearGroup(group)
+      requestRenderRef.current?.()
       return
     }
 
@@ -426,27 +499,17 @@ export function ThreeViewport({ features, faces, revision, selectedFeatureId, se
         return
       }
       clearGroup(group)
-      for (const mesh of meshes) group.add(mesh)
-
-      const bounds = new THREE.Box3().setFromObject(group)
-      if (!bounds.isEmpty()) {
-        const size = bounds.getSize(new THREE.Vector3())
-        const center = bounds.getCenter(new THREE.Vector3())
-        const diagonal = Math.max(size.length(), 1)
-        const fitKey = `${revision}:${features[0]?.mesh ?? ''}`
-        if (cameraFitKeyRef.current !== fitKey) {
-          cameraFitKeyRef.current = fitKey
-          centerRef.current.copy(center)
-          distanceRef.current = diagonal * 1.5
-          controlsRef.current?.target.copy(center)
-          const camera = cameraRef.current
-          if (camera) {
-            positionCamera(camera, center, diagonal * 1.5, viewRef.current)
-            camera.lookAt(center)
-          }
-          controlsRef.current?.update()
-        }
+      for (const mesh of meshes) {
+        mesh.visible = !hiddenRef.current.has(mesh.userData.featureId)
+        group.add(mesh)
       }
+
+      const fitKey = `${revision}:${features[0]?.mesh ?? ''}`
+      if (cameraFitKeyRef.current !== fitKey) {
+        cameraFitKeyRef.current = fitKey
+        fitVisible()
+      }
+      requestRenderRef.current?.()
     }
     void loadItems().catch((error: unknown) => {
       if (!cancelled) console.error('Could not load the CAD preview', error)
@@ -457,22 +520,43 @@ export function ThreeViewport({ features, faces, revision, selectedFeatureId, se
     }
   }, [features, faces, revision, selectionMode, useFaceMeshes])
 
+  // Keep the loaded meshes and the current orbit while changing visibility.
+  useEffect(() => {
+    hiddenRef.current = hiddenBodies
+    modelGroupRef.current?.children.forEach(mesh => {
+      mesh.visible = !hiddenBodies.has(mesh.userData.featureId)
+    })
+  }, [hiddenBodies])
+
   useEffect(() => {
     if (gridRef.current) gridRef.current.visible = showGrid
   }, [showGrid])
 
-  useEffect(() => {
+  function fitVisible() {
     const camera = cameraRef.current
     const controls = controlsRef.current
-    if (!camera || !controls || viewRef.current === cameraView) return
-    viewRef.current = cameraView
-    const center = centerRef.current
-    const distance = distanceRef.current
+    const group = modelGroupRef.current
+    if (!camera || !controls || !group) return
+    const bounds = new THREE.Box3()
+    for (const object of group.children) {
+      if (object.visible) bounds.expandByObject(object)
+    }
+    if (bounds.isEmpty()) return
+    const center = bounds.getCenter(new THREE.Vector3())
+    const diagonal = Math.max(bounds.getSize(new THREE.Vector3()).length(), 1)
+    camera.far = Math.max(2000, diagonal * 20)
+    camera.updateProjectionMatrix()
+    controls.maxDistance = camera.far * 0.8
     controls.target.copy(center)
-    positionCamera(camera, center, distance, cameraView)
+    positionCamera(camera, center, diagonal * 1.5 / Math.min(1, camera.aspect), viewRef.current)
     camera.lookAt(center)
     controls.update()
-  }, [cameraView])
+  }
+
+  useEffect(() => {
+    viewRef.current = cameraView
+    fitVisible()
+  }, [cameraView, fitRequest])
 
   useEffect(() => {
     if (!modelGroupRef.current) return
@@ -493,7 +577,7 @@ export function ThreeViewport({ features, faces, revision, selectedFeatureId, se
       for (const bodyId of bodyIds) {
         const bounds = new THREE.Box3()
         for (const object of modelGroupRef.current.children) {
-          if (object.userData.featureId === bodyId) bounds.expandByObject(object)
+          if (object.visible && object.userData.featureId === bodyId) bounds.expandByObject(object)
         }
         if (bounds.isEmpty()) continue
         const outline = new THREE.Box3Helper(bounds, '#8dd9bd')
@@ -512,6 +596,7 @@ export function ThreeViewport({ features, faces, revision, selectedFeatureId, se
     clearDimensions(group)
     const selectedFaces = new Set(selectedItems.flatMap((selection) => selection.faceId ? [selection.faceId] : []))
     for (const face of faces) {
+      if (hiddenBodies.has(face.featureId)) continue
       for (const edge of face.edges ?? []) {
         const pin = pinnedDimensions.find((item) => item.faceId === face.id && item.edgeId === edge.id)
         if (!selectedFaces.has(face.id) && !pin) continue
@@ -538,9 +623,19 @@ export function ThreeViewport({ features, faces, revision, selectedFeatureId, se
       }
     }
     return () => clearDimensions(group)
-  }, [faces, selectedItems, pinnedDimensions])
+  }, [faces, selectedItems, pinnedDimensions, hiddenBodies])
 
-  return <div className="viewport-canvas" ref={hostRef} aria-label="Interactive BREP CAD preview" />
+  // Invalidate only for scene changes, never for chat or catalog polling.
+  useEffect(() => {
+    visibleRef.current = visible
+    requestRenderRef.current?.()
+  }, [visible, showGrid, hiddenBodies, selectedBody, selectedItems, pinnedDimensions, appearance, cameraView, fitRequest])
+
+  return <div className="viewport-canvas" ref={hostRef} aria-label="Interactive BREP CAD preview">
+    {selectedBody && <button ref={bodyButton} type="button" className="body-eye"
+      aria-label={`Hide ${selectedBody.name}`} title={`Hide ${selectedBody.name}`}
+      onClick={() => onHideBody(selectedBody.id)}><EyeOff size={19}/></button>}
+  </div>
 }
 
 function clearGroup(group: THREE.Group) {
