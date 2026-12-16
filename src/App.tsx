@@ -1,20 +1,23 @@
-import { useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
 import {
   Box,
+  Upload,
+  CircleUserRound, FolderOpen, Share, Plus, FileBox, Package,
+  X,
   Check,
   ChevronDown,
   Circle,
-  Copy,
-  Focus,
+  Focus, Eye, EyeOff,
   Grid2X2,
   Layers,
-  Send,
-  Terminal as TerminalIcon,
+  MessageCircle, PanelRightOpen,
 } from 'lucide-react'
 import { ThreeViewport } from './ThreeViewport'
 import type { CameraView, GeometrySelection, ModelAppearance, PinnedDimension, PreviewFace, SelectionMode, ViewportContext } from './ThreeViewport'
-import { TerminalPanel } from './TerminalPanel'
-import type { TerminalPanelHandle } from './TerminalPanel'
+import { SidebarDivider } from './SidebarDivider'
+import { Account, CodexPanel } from './CodexPanel'
+import { useCodex } from './useCodex'
+import { exportFile } from './exportFile'
 import './App.css'
 
 interface FeatureInfo {
@@ -22,7 +25,7 @@ interface FeatureInfo {
   name: string
   color: string
   kind: string
-  volume: number
+  volume: number | null
   bounds: { min: number[]; max: number[]; size: number[] }
   solidCount: number
   faceCount: number
@@ -30,6 +33,7 @@ interface FeatureInfo {
 }
 
 interface ModelManifest {
+  meshOnly?: boolean
   modelId: string
   sourcePath: string
   name: string
@@ -38,7 +42,7 @@ interface ModelManifest {
   generatedAt: string
   valid: boolean
   bounds: { min: number[]; max: number[]; size: number[] }
-  volume: number
+  volume: number | null
   solidCount: number
   faceCount: number
   faces: PreviewFace[]
@@ -65,6 +69,8 @@ interface ContextMenuState extends ViewportContext {
   top: number
 }
 
+const Terminal = lazy(() => import('./TerminalPanel').then(module => ({ default: module.TerminalPanel })))
+
 const defaultAppearance: ModelAppearance = { bodies: {}, faces: {} }
 const colorSwatches = ['#779393', '#ddb16d', '#e8e8e1', '#464d52', '#d46b63', '#dd924e', '#e8c75e', '#85b77b', '#5da995', '#69a7cc', '#7f88cf', '#b383bc']
 
@@ -72,29 +78,119 @@ function uniqueSelections(items: GeometrySelection[]) {
   return items.filter((item, index) => items.findIndex((candidate) => candidate.featureId === item.featureId && candidate.faceId === item.faceId) === index)
 }
 
+const wideLayout = window.matchMedia('(min-width: 760px) and (min-aspect-ratio: 2/3)')
+
 function App() {
+  const [terminal, setTerminal] = useState(false)
   const [catalog, setCatalog] = useState<ModelCatalog | null>(null)
-  const [selectedModelId, setSelectedModelId] = useState<string | null>(null)
-  const [modelMenuOpen, setModelMenuOpen] = useState(false)
+  const [selectedModelId, setSelectedModelId] = useState<string | null>(() => {
+    try { return sessionStorage.getItem('form-cad-project') } catch { return null }
+  })
+  const [newProjects, setNewProjects] = useState<Record<string, string>>(() => {
+    try { return JSON.parse(sessionStorage.getItem('form-cad-drafts') || '{}') ?? {} }
+    catch { return {} }
+  })
+  useEffect(() => {
+    try {
+      if (selectedModelId) sessionStorage.setItem('form-cad-project', selectedModelId)
+      sessionStorage.setItem('form-cad-drafts', JSON.stringify(newProjects))
+    } catch { /* Keep working in memory if storage is unavailable. */ }
+  }, [selectedModelId, newProjects])
+  const [sheet, setSheet] = useState<'library' | 'account' | 'share' | 'parts' | null>(null)
+  const [wide, setWide] = useState(wideLayout.matches)
+  const [sidebar, setSidebar] = useState(() => {
+    try { return localStorage.getItem('form-cad-sidebar') !== 'hidden' } catch { return true }
+  })
+  const [phoneChat, setPhoneChat] = useState(false)
+  const [skillsOpen, setSkillsOpen] = useState(false)
+  const expanded = wide ? sidebar : phoneChat
+  function setExpanded(open: boolean) {
+    if (!open) setSkillsOpen(false)
+    if (!wide) return setPhoneChat(open)
+    setSidebar(open)
+    try { localStorage.setItem('form-cad-sidebar', open ? 'visible' : 'hidden') } catch { /* Session only. */ }
+  }
+  useEffect(() => {
+    const resize = () => setWide(wideLayout.matches)
+    wideLayout.addEventListener('change', resize)
+    return () => wideLayout.removeEventListener('change', resize)
+  }, [])
+  const dialog = useRef<HTMLDialogElement>(null)
+  const projectTitle = selectedModelId ? newProjects[selectedModelId] : undefined
+  const creating = !!projectTitle
+    && !catalog?.models.some(model => model.id === selectedModelId && model.rendered)
+  const connection = useCodex(selectedModelId || 'workspace', sheet === 'library')
+  useEffect(() => {
+    if (sheet && !dialog.current?.open) dialog.current?.showModal()
+    if (!sheet) dialog.current?.close()
+  }, [sheet])
   const [cameraMenuOpen, setCameraMenuOpen] = useState(false)
   const [manifest, setManifest] = useState<ModelManifest | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [selectedFaceId, setSelectedFaceId] = useState<string | null>(null)
   const [selectedItems, setSelectedItems] = useState<GeometrySelection[]>([])
   const [selectionMode, setSelectionMode] = useState<SelectionMode>('body')
+  const [fitRequest, setFitRequest] = useState(0)
   const [cameraView, setCameraView] = useState<CameraView>('iso')
   const [showGrid, setShowGrid] = useState(false)
-  const [agentRequest, setAgentRequest] = useState('')
-  const [terminalOpen, setTerminalOpen] = useState(false)
+  const [attachments, setAttachments] = useState<Record<string, string[]>>({})
+  const photos = attachments[selectedModelId || ''] || []
+  const setPhotos = (next: string[]) => {
+    if (!selectedModelId) return
+    setAttachments(current => ({ ...current, [selectedModelId]: next }))
+  }
+  const selectionVersion = useRef(0)
+  const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const agentRequest = drafts[selectedModelId || ''] || ''
+  const setAgentRequest = (value: string) => {
+    setDrafts(current => ({ ...current, [selectedModelId || '']: value }))
+  }
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
-  const [pinnedDimensions, setPinnedDimensions] = useState<PinnedDimension[]>([])
+  const [hiddenByModel, setHiddenByModel] = useState<Record<string, string[]>>({})
+  const [allPins, setPinnedDimensions] = useState<PinnedDimension[]>([])
   const [savedAppearance, setSavedAppearance] = useState<{ modelId: string; colors: ModelAppearance } | null>(null)
   const [customColor, setCustomColor] = useState('#779393')
   const [savingColor, setSavingColor] = useState(false)
   const [notice, setNotice] = useState('')
-  const modelSwitcherRef = useRef<HTMLDivElement>(null)
+
+  const [connected, setConnected] = useState<boolean | null>(null)
+  const [importing, setImporting] = useState(false)
+  const [importError, setImportError] = useState('')
+  const fileInput = useRef<HTMLInputElement>(null)
+
+  async function importFile(file: File) {
+    setImportError('')
+    if (!/\.(stp|step|stl)$/i.test(file.name) || !file.size || file.size > 32 * 1024 * 1024) {
+      setImportError('Choose a non-empty STEP, STP or STL file up to 32 MB.')
+      return
+    }
+    const startVersion = selectionVersion.current
+    setImporting(true)
+    setSheet(null)
+    try {
+      const result = await fetch('/api/import?name=' + encodeURIComponent(file.name), {
+        method: 'POST', body: file, signal: AbortSignal.timeout(150000),
+      })
+      const data = await result.json()
+      if (!result.ok || !data.id) throw new Error(data.error || 'Import failed.')
+      if (selectionVersion.current === startVersion) selectModel(data.id)
+      setNotice('Imported ' + file.name)
+    } catch (error) {
+      setImportError(error instanceof Error ? error.message : 'Import failed. Try again.')
+    } finally {
+      setImporting(false)
+    }
+  }
+
+  function handleExport(event: React.MouseEvent<HTMLAnchorElement>) {
+    const standalone = window.matchMedia('(display-mode: standalone)').matches ||
+      ('standalone' in navigator && navigator.standalone)
+    if (!standalone) return
+    setSheet(null)
+    event.preventDefault()
+    void exportFile(event.currentTarget, setNotice)
+  }
   const cameraMenuRef = useRef<HTMLDivElement>(null)
-  const terminalRef = useRef<TerminalPanelHandle>(null)
 
   useEffect(() => {
     const viewport = window.visualViewport
@@ -102,7 +198,8 @@ function App() {
 
     const updateKeyboardInset = () => {
       const coveredHeight = window.innerHeight - viewport.height - viewport.offsetTop
-      const keyboardInset = coveredHeight > 120 ? coveredHeight : 0
+      // Folding the display can temporarily report a zero-height viewport.
+      const keyboardInset = viewport.height > 0 && coveredHeight > 120 ? coveredHeight : 0
       document.documentElement.style.setProperty('--keyboard-inset', `${Math.max(0, Math.ceil(keyboardInset))}px`)
     }
     const resetKeyboardInset = () => document.documentElement.style.setProperty('--keyboard-inset', '0px')
@@ -120,16 +217,14 @@ function App() {
   }, [])
 
   useEffect(() => {
-    if (!modelMenuOpen && !cameraMenuOpen && !contextMenu) return
+    if (!cameraMenuOpen && !contextMenu) return
     const closeOutside = (event: PointerEvent) => {
       const target = event.target as Node
-      if (modelMenuOpen && !modelSwitcherRef.current?.contains(target)) setModelMenuOpen(false)
       if (cameraMenuOpen && !cameraMenuRef.current?.contains(target)) setCameraMenuOpen(false)
       if (contextMenu && !(target instanceof Element && target.closest('.selection-context-menu'))) setContextMenu(null)
     }
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        setModelMenuOpen(false)
         setCameraMenuOpen(false)
         setContextMenu(null)
       }
@@ -140,50 +235,67 @@ function App() {
       document.removeEventListener('pointerdown', closeOutside)
       document.removeEventListener('keydown', closeOnEscape)
     }
-  }, [modelMenuOpen, cameraMenuOpen, contextMenu])
+  }, [cameraMenuOpen, contextMenu])
 
   useEffect(() => {
     let active = true
     let latestCatalog = ''
+    let pending = false
     const refreshCatalog = async () => {
+      if (pending || document.hidden) return
+      pending = true
       try {
-        const response = await fetch(`/generated/catalog.json?poll=${Date.now()}`, { cache: 'no-store' })
-        if (!response.ok) return
+        const response = await fetch(`/generated/catalog.json?poll=${Date.now()}`, { cache: 'no-store', signal: AbortSignal.timeout(10000) })
+        if (!response.ok) throw new Error('Catalog unavailable')
         const next = await response.json() as ModelCatalog
+        if (active) setConnected(true)
         const signature = `${next.activeModelId}:${next.models.map((model) => `${model.id}=${model.revision ?? 'source'}`).join(',')}`
         if (!active || signature === latestCatalog) return
         latestCatalog = signature
         setCatalog(next)
-        setSelectedModelId((current) => {
-          const rendered = next.models.filter((model) => model.rendered)
-          if (current && rendered.some((model) => model.id === current)) return current
-          if (rendered.some((model) => model.id === next.activeModelId)) return next.activeModelId
-          return rendered[0]?.id ?? null
+        // A catalog update can add projects, but never changes the open one.
+        setSelectedModelId(current => {
+          if (current) return current
+          const rendered = next.models.filter(model => model.rendered)
+          return rendered.find(model => model.id === next.activeModelId)?.id ?? rendered[0]?.id ?? null
         })
       } catch {
-        // The first catalog is created by the Python CAD CLI.
+        if (active) setConnected(false)
+      } finally {
+        pending = false
       }
     }
+    document.addEventListener('visibilitychange', refreshCatalog)
     void refreshCatalog()
     const interval = window.setInterval(() => void refreshCatalog(), 1600)
     return () => {
+      document.removeEventListener('visibilitychange', refreshCatalog)
       active = false
       window.clearInterval(interval)
     }
   }, [])
 
+  const catalogRevision = useEffectEvent((id: string) => catalog?.models.find((model) => model.id === id)?.revision)
+
   useEffect(() => {
-    if (!selectedModelId) return
+    if (!selectedModelId || creating) return
     let active = true
     let latestRevision = ''
+    let fetching = false
     const refreshModel = async () => {
+      if (document.hidden || fetching || (latestRevision && latestRevision === catalogRevision(selectedModelId))) return
+      fetching = true
       try {
-        const response = await fetch(`/generated/models/${encodeURIComponent(selectedModelId)}/manifest.json?poll=${Date.now()}`, { cache: 'no-store' })
+        const response = await fetch(`/generated/models/${encodeURIComponent(selectedModelId)}/manifest.json?poll=${Date.now()}`, { cache: 'no-store', signal: AbortSignal.timeout(15000) })
         if (!response.ok) return
         const next = await response.json() as ModelManifest
         if (!active || next.revision === latestRevision) return
         const regenerated = latestRevision !== ''
         latestRevision = next.revision
+        if (!regenerated) {
+          setContextMenu(null)
+          setSelectionMode('body')
+        }
         setManifest(next)
         try {
           const saved = JSON.parse(localStorage.getItem(`cad-dimensions:${next.modelId}:${next.revision}`) ?? '[]') as PinnedDimension[]
@@ -191,25 +303,29 @@ function App() {
         } catch { setPinnedDimensions([]) }
         setSelectedId((current) => regenerated && next.features.some((feature) => feature.id === current)
           ? current
-          : next.features[0]?.id ?? null)
+          : null)
         setSelectedFaceId((current) => regenerated && next.faces.some((face) => face.id === current) ? current : null)
         setSelectedItems((current) => {
           const kept = regenerated ? current.filter((item) => next.features.some((feature) => feature.id === item.featureId)
             && (!item.faceId || next.faces.some((face) => face.id === item.faceId))) : []
-          return kept.length ? kept : next.features[0] ? [{ featureId: next.features[0].id, faceId: null }] : []
+          return kept
         })
         if (regenerated) setNotice('Model updated')
       } catch {
         // The selected model may not have been rendered yet.
+      } finally {
+        fetching = false
       }
     }
+    document.addEventListener('visibilitychange', refreshModel)
     void refreshModel()
     const interval = window.setInterval(() => void refreshModel(), 1600)
     return () => {
+      document.removeEventListener('visibilitychange', refreshModel)
       active = false
       window.clearInterval(interval)
     }
-  }, [selectedModelId])
+  }, [selectedModelId, creating])
 
   useEffect(() => {
     if (!notice) return
@@ -218,7 +334,19 @@ function App() {
   }, [notice])
 
   const currentManifest = manifest?.modelId === selectedModelId ? manifest : null
+  const hiddenBodies = useMemo(() => {
+    const hidden = new Set(currentManifest ? hiddenByModel[currentManifest.modelId] : [])
+    return new Set(currentManifest?.features.filter(part => hidden.has(part.id)).map(part => part.id))
+  }, [currentManifest, hiddenByModel])
+  const pinnedDimensions = useMemo(() => {
+    if (!hiddenBodies.size) return allPins
+    const hiddenFaces = new Set(currentManifest?.faces.filter(face => hiddenBodies.has(face.featureId)).map(face => face.id))
+    return allPins.filter(pin => !hiddenFaces.has(pin.faceId))
+  }, [allPins, currentManifest, hiddenBodies])
   const availableModels = catalog?.models.filter((model) => model.rendered) ?? []
+  const runningModels = connection.chat?.runningModels ?? []
+  const pendingProjects = [...new Set([...Object.keys(newProjects), ...runningModels])]
+    .filter(id => !availableModels.some(model => model.id === id))
   const selectedFeature = currentManifest?.features.find((feature) => feature.id === selectedId) ?? null
   const selectedFace = currentManifest?.faces.find((face) => face.id === selectedFaceId) ?? null
   const selectedContext = contextMenu
@@ -227,7 +355,7 @@ function App() {
 
   const appearance = savedAppearance?.modelId === selectedModelId ? savedAppearance.colors : defaultAppearance
   useEffect(() => {
-    if (!selectedModelId) return
+    if (!selectedModelId || creating) return
     let active = true
     void fetch(`/api/models/${selectedModelId}/appearance`, { cache: 'no-store' }).then(async (response) => {
       if (!response.ok) return
@@ -235,7 +363,7 @@ function App() {
       if (active) setSavedAppearance({ modelId: selectedModelId, colors })
     }).catch(() => {})
     return () => { active = false }
-  }, [selectedModelId])
+  }, [selectedModelId, creating])
 
   const saveColor = async (color: string | null) => {
     if (!contextMenu || !selectedModelId) return
@@ -263,8 +391,11 @@ function App() {
   const dimensionStorageKey = currentManifest ? `cad-dimensions:${currentManifest.modelId}:${currentManifest.revision}` : null
 
   const saveDimensions = (next: PinnedDimension[]) => {
-    setPinnedDimensions(next)
-    if (dimensionStorageKey) localStorage.setItem(dimensionStorageKey, JSON.stringify(next))
+    selectionVersion.current++
+    // A hidden pin stays saved, but is excluded from the viewer and the chat.
+    const pins = [...allPins.filter(pin => !pinnedDimensions.includes(pin)), ...next]
+    setPinnedDimensions(pins)
+    if (dimensionStorageKey) localStorage.setItem(dimensionStorageKey, JSON.stringify(pins))
   }
   const toggleDimension = (faceId: string, edgeId: string) => {
     const exists = pinnedDimensions.some((pin) => pin.faceId === faceId && pin.edgeId === edgeId)
@@ -272,6 +403,7 @@ function App() {
   }
 
   const selectViewport = (featureId: string | null, faceId: string | null, additive = false) => {
+    selectionVersion.current++
     setSelectedId(featureId)
     setSelectedFaceId(faceId)
     setSelectedItems((current) => {
@@ -283,10 +415,32 @@ function App() {
     setContextMenu(null)
   }
 
+  function changeVisibility(hidden: Set<string>, fit = false) {
+    if (!currentManifest) return
+    selectionVersion.current++
+    setContextMenu(null)
+    setHiddenByModel(current => ({ ...current, [currentManifest.modelId]: [...hidden] }))
+    const kept = selectedItems.filter(item => !hidden.has(item.featureId))
+    setSelectedItems(kept)
+    if (selectedId && hidden.has(selectedId)) {
+      setSelectedId(kept.at(-1)?.featureId ?? null)
+      setSelectedFaceId(kept.at(-1)?.faceId ?? null)
+    }
+    if (fit) setFitRequest(value => value + 1)
+  }
+
+  function toggleBody(id: string) {
+    const next = new Set(hiddenBodies)
+    if (next.has(id)) next.delete(id)
+    else next.add(id)
+    changeVisibility(next)
+  }
+
   const openContextMenu = (selection: ViewportContext, additive = false) => {
     const face = currentManifest?.faces.find((item) => item.id === selection.faceId)
     const feature = currentManifest?.features.find((item) => item.id === selection.featureId)
     setCustomColor((selection.faceId ? appearance.faces[selection.faceId] : undefined) ?? appearance.bodies[selection.featureId] ?? face?.color ?? feature?.color ?? '#779393')
+    selectionVersion.current++
     setSelectedId(selection.featureId)
     setSelectedFaceId(selection.faceId)
     const selections = additive
@@ -299,7 +453,7 @@ function App() {
       ...selection,
       selections,
       left: Math.max(8, Math.min(selection.x, window.innerWidth - 238)),
-      top: Math.max(8, Math.min(selection.y, window.innerHeight - 330)),
+      top: Math.max(8, Math.min(selection.y, window.innerHeight - 402)),
     })
   }
 
@@ -321,7 +475,7 @@ function App() {
           ? `Selected body/feature: ${feature.name}; feature id ${feature.id}.`
           : 'Selection: the whole model.']
     return [
-      `Update the CAD model "${currentManifest.name}".`,
+      `The current CAD model is "${currentManifest.name}".`,
       `Source file: ${currentManifest.sourcePath}. Model id: ${currentManifest.modelId}.`,
       ...selectionLines,
       ...pinnedDimensions.flatMap((pin) => {
@@ -331,129 +485,103 @@ function App() {
         return [`Pinned edge: ${pin.edgeId} on ${pin.faceId}; ${edge.curveType} length ${edge.length.toFixed(3)} mm; endpoints ${JSON.stringify([edge.points[0], edge.points[edge.points.length - 1]])}.${pin.targetLength ? ` Requested length: ${pin.targetLength} mm.` : ''}`]
       }),
       '',
-      'Requested change:',
-      agentRequest.trim() || '[Add the design change here.]',
-      '',
-      `Edit only ${currentManifest.sourcePath} and preserve unrelated geometry. Then run:`,
-      `uv run cad validate ${currentManifest.modelId}`,
-      `uv run cad render ${currentManifest.modelId}`,
+      'For requested edits only, follow these instructions.',
+      currentManifest.meshOnly
+        ? `Preserve ${currentManifest.sourcePath} as an STL reference in mm. Rebuild the requested geometry in models/${currentManifest.modelId}.py with build123d. Then run:`
+        : `Edit only ${currentManifest.sourcePath} and preserve unrelated geometry. Then run:`,
+      `uv run --offline --no-sync cad validate ${currentManifest.modelId}`,
+      `uv run --offline --no-sync cad render ${currentManifest.modelId}`,
     ].join('\n')
   }
 
-  const copyTask = async (featureId = selectedContext.featureId, faceId = selectedContext.faceId, selections = selectedContext.selections) => {
-    const brief = makeTaskBrief(featureId, faceId, selections)
-    if (!brief) return
-    setContextMenu(null)
-    setNotice('Copying task brief…')
-    let timeoutId = 0
-    const write = navigator.clipboard?.writeText(brief)
-    const copied = write
-      ? await Promise.race([
-        write.then(() => true).catch(() => false),
-        new Promise<boolean>((resolve) => { timeoutId = window.setTimeout(() => resolve(false), 1200) }),
-      ])
-      : false
-    window.clearTimeout(timeoutId)
-    if (copied) {
-      setNotice('Task brief copied')
-      return
+  function selectModel(id: string) {
+    if (selectedModelId !== id) {
+      setPhoneChat(false)
+      setNotice('')
+      setPinnedDimensions([])
+      setSkillsOpen(false)
+      selectViewport(null, null)
+      setSelectionMode('body')
     }
-
-    const fallback = document.createElement('textarea')
-    fallback.value = brief
-    fallback.style.position = 'fixed'
-    fallback.style.opacity = '0'
-    document.body.appendChild(fallback)
-    fallback.select()
-    const fallbackCopied = document.execCommand('copy')
-    fallback.remove()
-    setNotice(fallbackCopied ? 'Task brief copied' : 'Copy unavailable; send the brief to terminal')
+    setSelectedModelId(id)
+    setSheet(null)
   }
 
-  const sendTaskToTerminal = (featureId = selectedContext.featureId, faceId = selectedContext.faceId, selections = selectedContext.selections) => {
-    const brief = makeTaskBrief(featureId, faceId, selections)
-    if (!brief) return
-    setTerminalOpen(true)
-    terminalRef.current?.paste(brief)
-    terminalRef.current?.focus()
+  function openConversation() {
+    setSkillsOpen(false)
     setContextMenu(null)
-    setNotice('Task pasted in terminal · press Enter when ready')
+    setExpanded(true)
   }
 
-  const resetView = () => setCameraView('iso')
+  async function submit() {
+    openConversation()
+    const context = creating
+      ? `Create models/${selectedModelId}.py with a descriptive CADModel name. Validate and render ${selectedModelId}.`
+      : makeTaskBrief(selectedContext.featureId, selectedContext.faceId, selectedContext.selections)
+    const version = selectionVersion.current
+    const labels = selectedContext.selections.map(item => {
+      const body = currentManifest?.features.find(feature => feature.id === item.featureId)
+      const face = currentManifest?.faces.find(face => face.id === item.faceId)
+      return [body?.name || item.featureId, face?.name].filter(Boolean).join(' · ')
+    })
+    for (const pin of pinnedDimensions) {
+      const face = currentManifest?.faces.find(item => item.id === pin.faceId)
+      const edge = face?.edges?.find(item => item.id === pin.edgeId)
+      if (edge) labels.push(`${face?.name} · Edge ${edge.index} · ${Number(edge.length.toFixed(2))} mm${pin.targetLength ? ' → ' + pin.targetLength + ' mm' : ''}`)
+    }
+    const sent = await connection.act('send', { text: agentRequest, context, selection: labels, photos })
+    if (sent && selectedModelId) {
+      if (creating && projectTitle?.startsWith('New model ') && agentRequest.trim()) {
+        setNewProjects(current => ({ ...current, [selectedModelId]: agentRequest.trim().split('\n')[0].slice(0, 60) }))
+      }
+      if (version === selectionVersion.current) {
+        selectViewport(null, null)
+        if (pinnedDimensions.length) saveDimensions([])
+      }
+      if (photos.length) setAttachments(current => current[selectedModelId] === photos ? { ...current, [selectedModelId]: [] } : current)
+      setDrafts(current => current[selectedModelId] === agentRequest ? { ...current, [selectedModelId]: '' } : current)
+    }
+  }
+
+  const modelName = creating ? projectTitle : currentManifest?.name || availableModels.find(model => model.id === selectedModelId)?.name
+  const selection = selectedItems.length > 1 ? `${selectedItems.length} selected`
+    : selectedFace ? `${selectedFeature?.name} · ${selectedFace.name}` : selectedFeature?.name || ''
+  const size = selectedFace?.bounds.size || selectedFeature?.bounds.size || currentManifest?.bounds.size
+
+  const resetView = () => {
+    setCameraView('iso')
+    setFitRequest(value => value + 1)
+  }
 
   return (
-    <main className="app-frame app-viewport">
-      <header className="topbar">
-        <a className="brand" href="#" aria-label="Form CAD home" onClick={(event) => event.preventDefault()}>
-          <span className="brand-mark"><Box size={17} /></span><span>FORM<span>/</span>CAD</span>
-        </a>
-
-        <div className="model-switcher" ref={modelSwitcherRef}>
-          <button type="button" className="model-switch-trigger" aria-label="Switch model" aria-expanded={modelMenuOpen} onClick={() => setModelMenuOpen((open) => !open)}>
-            <span>{availableModels.find((model) => model.id === selectedModelId)?.name ?? 'Waiting for a rendered model'}</span><ChevronDown size={14} />
-          </button>
-          {modelMenuOpen && (
-            <div className="model-switch-menu" role="menu" aria-label="Rendered models">
-              {availableModels.map((model) => (
-                <button key={model.id} type="button" role="menuitemradio" aria-checked={model.id === selectedModelId} className={model.id === selectedModelId ? 'selected' : ''} onClick={() => {
-                  setSelectedModelId(model.id)
-                  setSelectedId(null)
-                  setSelectedFaceId(null)
-                  setSelectedItems([])
-                  setContextMenu(null)
-                  setSelectionMode('body')
-                  setModelMenuOpen(false)
-                }}>
-                  <span>{model.name}</span><small>{model.id}</small>
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-
-        <div className="topbar-actions">
-          {selectedModelId && <a className="export-link" href={`/generated/models/${selectedModelId}/model.step`} download={`${selectedModelId}.step`} aria-label="Export STEP model">Export STEP</a>}
-          {currentManifest?.partsArchive && <a className="parts-link" href={currentManifest.partsArchive} download={`${selectedModelId}-parts.zip`}>Parts ZIP</a>}
-          <button className={`terminal-toggle${terminalOpen ? ' active' : ''}`} type="button" aria-pressed={terminalOpen} onClick={() => setTerminalOpen((open) => !open)}><TerminalIcon size={15} /><span>Terminal</span></button>
-        </div>
+    <main className={`studio app-viewport${expanded ? wide ? ' with-sidebar' : ' with-phone-chat' : ''}`}>
+      <header className="studio-bar">
+        <button className="icon-btn library-button" aria-label="Models and imports" onClick={() => setSheet('library')}><FolderOpen /><span>Models</span></button>
+        <button className="model-title" aria-label={`Switch CAD model, ${modelName || 'Models'}`} onClick={() => setSheet('library')}>
+          <span>{modelName || 'Models'}</span><ChevronDown size={16}/>
+        </button>
+        <button className="icon-btn" aria-label="Share model" disabled={!currentManifest} onClick={() => setSheet('share')}><Share /></button>
+        <button className={`icon-btn account-icon${connection.chat?.account ? ' signed-in' : ''}`} aria-label="Codex account" onClick={() => setSheet('account')}><CircleUserRound /></button>
+        {!expanded && <button className="open-chat" onClick={() => setExpanded(true)} aria-label="Open Codex chat">
+          {connection.chat?.progress ? <span className="activity-dot"/> : <PanelRightOpen size={19}/>} Codex
+        </button>}
+        <input ref={fileInput} hidden type="file" aria-label="Import STEP or STL" onChange={event => {
+          const file = event.target.files?.[0]
+          event.target.value = ''
+          if (file) void importFile(file)
+        }}/>
       </header>
-
-      <div className="workspace-grid">
-        <aside className="feature-panel" aria-label="Model bodies">
-          <div className="panel-heading"><Layers size={15} /><span>BODIES</span><span className="body-count">{currentManifest?.features.length ?? 0}</span></div>
-          <div className="feature-list">
-            {currentManifest?.features.map((feature) => {
-              const selectedCount = selectedItems.filter((item) => item.featureId === feature.id).length
-              const selected = selectedCount > 0
-              return (
-                <button key={feature.id} type="button" className={`feature-item${selected ? ' selected' : ''}`} aria-pressed={selected} aria-label={`${feature.name}${selectedCount > 1 ? `, ${selectedCount} items selected` : selected ? ', selected' : ''}`} onClick={(event) => {
-                  selectViewport(feature.id, null, event.shiftKey)
-                  if (!event.shiftKey) setSelectionMode('body')
-                }} onContextMenu={(event) => {
-                  event.preventDefault()
-                  openContextMenu({ featureId: feature.id, faceId: null, selections: selectedItems, x: event.clientX, y: event.clientY })
-                }}>
-                  <span className="feature-color" style={{ background: appearance.bodies[feature.id] ?? feature.color }} />
-                  <span className="feature-copy"><strong>{feature.name}</strong><small>{feature.kind}</small></span>
-                  <span className="feature-solid-count">{selectedCount > 1 ? `${selectedCount} selected` : feature.solidCount}</span>
-                </button>
-              )
-            })}
-            {!currentManifest && <p className="panel-empty">Render a model with <code>uv run cad render-all</code>.</p>}
-          </div>
-        </aside>
-
-        <section className={`viewport-panel${terminalOpen ? ' terminal-open' : ''}`} aria-label="Interactive CAD viewer">
+      <section className="viewport-panel" aria-label="Interactive CAD viewer">
           <div className="viewport-toolbar">
             <div className="mode-switch" role="group" aria-label="Selection mode">
               <button type="button" className={selectionMode === 'body' ? 'active' : ''} aria-pressed={selectionMode === 'body'} onClick={() => {
                 setSelectionMode('body')
-                setSelectedFaceId(null)
+                selectViewport(selectedId, null)
               }}><Box size={14} />Body</button>
-              <button type="button" className={selectionMode === 'face' ? 'active' : ''} aria-pressed={selectionMode === 'face'} onClick={() => setSelectionMode('face')}><Circle size={13} />Face</button>
+              <button type="button" disabled={currentManifest?.meshOnly} className={selectionMode === 'face' ? 'active' : ''} aria-pressed={selectionMode === 'face'} onClick={() => setSelectionMode('face')}><Circle size={13} />Face</button>
             </div>
             <div className="view-tools">
+              <button className="tool-button" type="button" aria-label="Parts and dimensions" onClick={() => setSheet('parts')}><Layers size={18}/></button>
               <button className={`tool-button${showGrid ? ' active' : ''}`} type="button" aria-label="Toggle grid" aria-pressed={showGrid} title="Toggle grid" onClick={() => setShowGrid((current) => !current)}><Grid2X2 size={15} /></button>
               <button className="tool-button" type="button" aria-label="Reset isometric view" title="Fit model" onClick={resetView}><Focus size={15} /></button>
               <div className="camera-menu" ref={cameraMenuRef}>
@@ -463,6 +591,7 @@ function App() {
                     {(['iso', 'top', 'bottom', 'front', 'back', 'left', 'right'] as CameraView[]).map((view) => (
                       <button type="button" role="menuitemradio" aria-checked={cameraView === view} className={cameraView === view ? 'selected' : ''} key={view} onClick={() => {
                         setCameraView(view)
+                        setFitRequest(value => value + 1)
                         setCameraMenuOpen(false)
                       }}>{view === 'iso' ? 'Isometric' : view[0].toUpperCase() + view.slice(1)}</button>
                     ))}
@@ -473,15 +602,21 @@ function App() {
           </div>
 
           <div className="viewport-stage">
+            {importing && <div className="toast" role="status">Importing and preparing preview…</div>}
+            {importError && <button className="import-error" role="alert" onClick={() => setImportError('')}>{importError}<X size={17} /></button>}
             {currentManifest ? (
               <ThreeViewport
+                visible={wide || !expanded}
+                hiddenBodies={hiddenBodies}
                 features={currentManifest.features}
                 faces={currentManifest.faces}
                 revision={currentManifest.revision}
+                onHideBody={toggleBody}
                 selectedFeatureId={selectedId}
                 selectedFaceId={selectedFaceId}
                 selectedItems={selectedItems}
                 selectionMode={selectionMode}
+                fitRequest={fitRequest}
                 cameraView={cameraView}
                 showGrid={showGrid}
                 onSelect={selectViewport}
@@ -490,19 +625,12 @@ function App() {
                 pinnedDimensions={pinnedDimensions}
                 onToggleDimension={toggleDimension}
               />
-            ) : <div className="preview-empty"><Box size={22} /><strong>No rendered model</strong><span>Run <code>uv run cad render-all</code> in the terminal.</span></div>}
+            ) : <div className="preview-empty"><Box size={46} strokeWidth={1.3}/><strong>{creating ? 'Start with an idea' : 'Your workspace'}</strong>
+              <span>{creating ? 'Describe your part below. Its preview will appear here.' : 'Open Models to pick a design or import a file.'}</span></div>}
 
             {currentManifest && (
               <div className="viewport-dimensions" aria-label="Model dimensions">
-                <BoundsReadout label="Model bounds" size={currentManifest.bounds.size} units={currentManifest.units} />
-                {selectedFeature && !selectedFace && (
-                  <BoundsReadout
-                    label={`${selectedFeature.name} bounds`}
-                    size={selectedFeature.bounds.size}
-                    units={currentManifest.units}
-                  />
-                )}
-                {selectedFace && <div className="viewport-face-area">{selectedFace.name} · Area <strong>{selectedFace.area.toLocaleString(undefined, { maximumFractionDigits: 2 })} {currentManifest.units}²</strong></div>}
+                <button className="measure-chip" onClick={() => setSheet('parts')}>{size?.map(n => Number(n.toFixed(1))).join(' × ')} mm</button>
                 {pinnedDimensions.length > 0 && (
                   <div className="pinned-dimensions" aria-label="Pinned edge dimensions">
                     <div className="bounds-label">PINNED EDGES · requested length</div>
@@ -516,17 +644,24 @@ function App() {
                         <button type="button" aria-label={`Remove pinned edge ${edge.index}`} onClick={() => toggleDimension(pin.faceId, pin.edgeId)}>×</button>
                       </div>
                     })}
-                    <button className="pinned-send" type="button" onClick={() => sendTaskToTerminal()}>Send dimensions to terminal</button>
+                    <button className="pinned-send" type="button" onClick={openConversation}>Ask Codex about these dimensions</button>
                   </div>
                 )}
               </div>
             )}
 
-            <div className="viewer-hint">Drag to orbit <span>·</span> Right-drag to pan <span>·</span> Shift-click or long-press to add</div>
-            {notice && <div className="toast"><Check size={14} />{notice}</div>}
+            {hiddenBodies.size > 0 && <button className="restore-bodies" onClick={() => changeVisibility(new Set(), true)}>
+              <EyeOff size={15}/>{hiddenBodies.size} hidden <strong>Show all</strong>
+            </button>}
+            {connected === false && <span className="preview-offline" role="status">Preview offline</span>}
+            {notice && !importing && <div className="toast" role="status"><Check size={14} />{notice}</div>}
             {contextMenu && (
               <div className="selection-context-menu" role="menu" aria-label="Selected geometry actions" style={{ left: contextMenu.left, top: contextMenu.top }}>
                 <div className="context-heading">{contextMenu.selections.length > 1 ? `${contextMenu.selections.length} SELECTED ITEMS` : contextMenu.faceId ? 'SELECTED FACE' : 'SELECTED BODY'}</div>
+                <button type="button" role="menuitem" onClick={() => toggleBody(contextMenu.featureId)}><EyeOff size={16}/>Hide body</button>
+                {currentManifest && currentManifest.features.length > 1 && <button type="button" role="menuitem" onClick={() => {
+                  changeVisibility(new Set(currentManifest.features.map(part => part.id).filter(id => id !== contextMenu.featureId)), true)
+                }}><Focus size={16}/>Isolate body</button>}
                 <div className="context-colors" role="group" aria-label={contextMenu.faceId ? 'Face color' : 'Body color'}>
                   <div className="context-color-label">COLOR</div>
                   <div className="color-swatches">
@@ -538,66 +673,94 @@ function App() {
                   </form>
                   <button className="reset-color" type="button" disabled={savingColor} onClick={() => void saveColor(null)}>Reset color</button>
                 </div>
-                <button type="button" role="menuitem" onClick={() => sendTaskToTerminal(contextMenu.featureId, contextMenu.faceId)}><Send size={14} />Send task to terminal</button>
-                <button type="button" role="menuitem" onClick={() => void copyTask(contextMenu.featureId, contextMenu.faceId)}><Copy size={14} />Copy task brief</button>
+                <button type="button" role="menuitem" onClick={openConversation}><MessageCircle size={16} />Ask Codex</button>
               </div>
             )}
           </div>
 
-          <TerminalPanel ref={terminalRef} open={terminalOpen} onClose={() => setTerminalOpen(false)} />
-        </section>
-
-        <aside className="inspector-panel" aria-label="Selection inspector">
-          <div className="panel-heading"><span className="selection-mark" /><span>{selectedItems.length > 1 ? `${selectedItems.length} SELECTED ITEMS` : 'SELECTION'}</span></div>
-          {selectedFeature ? (
-            <>
-              <div className="selection-summary">
-                <span className="feature-color large" style={{ background: (selectedFace ? appearance.faces[selectedFace.id] : undefined) ?? appearance.bodies[selectedFeature.id] ?? selectedFeature.color }} />
-                <div><strong>{selectedFace ? `${selectedFeature.name} · Face ${selectedFace.index}` : selectedFeature.name}</strong><small>{selectedFace ? selectedFace.surfaceType : selectedFeature.kind}</small></div>
-              </div>
-              <dl className="measurements">
-                {selectedFace ? <>
-                  <Measurement label="Surface" value={selectedFace.surfaceType} />
-                  <Measurement label="Area" value={`${selectedFace.area.toLocaleString(undefined, { maximumFractionDigits: 2 })} ${currentManifest?.units ?? 'mm'}²`} />
-                  <Measurement label="Face ID" value={selectedFace.id} />
-                </> : <>
-                  <Measurement label="X" value={`${selectedFeature.bounds.size[0].toFixed(1)} mm`} />
-                  <Measurement label="Y" value={`${selectedFeature.bounds.size[1].toFixed(1)} mm`} />
-                  <Measurement label="Z" value={`${selectedFeature.bounds.size[2].toFixed(1)} mm`} />
-                  <Measurement label="Volume" value={`${selectedFeature.volume.toLocaleString(undefined, { maximumFractionDigits: 1 })} mm³`} />
-                </>}
-                <Measurement label="Source" value={currentManifest?.sourcePath ?? ''} />
-              </dl>
-            </>
-          ) : <p className="panel-empty">Select a body or face in the viewer.</p>}
-
-          <div className="change-note">
-            <label htmlFor="agent-request">CHANGE NOTE</label>
-            <textarea id="agent-request" placeholder={selectedFace ? 'Describe what should change on this face…' : 'Describe the model change…'} value={agentRequest} onChange={(event) => setAgentRequest(event.target.value)} />
-            <button type="button" className="send-task" disabled={!currentManifest} onClick={() => sendTaskToTerminal()}><Send size={14} />Send to terminal</button>
-            <button type="button" className="copy-task" disabled={!currentManifest} onClick={() => void copyTask()}><Copy size={14} />Copy task brief</button>
+      </section>
+      {wide && expanded && <SidebarDivider />}
+      {expanded && <CodexPanel key={selectedModelId} connection={connection} close={() => setExpanded(false)}
+      skillsOpen={skillsOpen} setSkillsOpen={setSkillsOpen}
+      photos={photos} setPhotos={setPhotos} modelName={modelName || 'Models'} signIn={() => setSheet('account')} draft={agentRequest}
+      setDraft={setAgentRequest}
+      submit={submit} selection={selection} clear={() => selectViewport(null, null)}
+      creating={creating} ready={creating || !!currentManifest} />}
+      {terminal && <Suspense fallback={null}><Terminal open onClose={() => setTerminal(false)}/></Suspense>}
+      <dialog ref={dialog} className="sheet" aria-labelledby="sheet-title" onCancel={() => setSheet(null)}
+        onClick={event => { if (event.target === event.currentTarget) setSheet(null) }}>
+        <div className="sheet-content">
+          <div className="sheet-head"><h2 id="sheet-title">{sheet === 'library' ? 'Models' : sheet === 'parts' ? 'Parts & dimensions' : sheet === 'account' ? 'Codex' : 'Share model'}</h2>
+            <button className="icon-btn" aria-label="Close" onClick={() => setSheet(null)}><X size={20}/></button>
           </div>
-        </aside>
-      </div>
+          {sheet === 'account' && <Account connection={connection}/>}
+          {sheet === 'library' && <>
+            <div className="library-actions">
+              <button className="primary" onClick={() => {
+                const id = 'design-' + crypto.getRandomValues(new Uint32Array(1))[0].toString(36)
+                setNewProjects(current => ({ ...current, [id]: 'New model ' + (Object.keys(current).length + 1) }))
+                selectModel(id)
+                setExpanded(true)
+              }}><Plus size={19}/>New model</button>
+              <button className="secondary" disabled={importing} onClick={() => fileInput.current?.click()}><Upload size={19}/>Import</button>
+            </div>
+            <p className="help">Import STEP, STP or STL files up to 32 MB.</p>
+            <div className="rows">
+              {pendingProjects.map(id => <button key={id} onClick={() => {
+                if (!newProjects[id]) setNewProjects(current => ({ ...current, [id]: id }))
+                selectModel(id)
+                setExpanded(true)
+              }}>
+                <MessageCircle size={20}/><span>{newProjects[id] || id}<small>{runningModels.includes(id) ? 'Codex is working' : 'Draft'}</small></span>
+                {id === selectedModelId && <Check size={18}/>}
+              </button>)}
+              {availableModels.map(model => <button key={model.id} onClick={() => selectModel(model.id)}>
+                <Box size={20}/><span>{model.name}<small>{runningModels.includes(model.id) ? 'Codex is working' : model.sourcePath.endsWith('.stl') ? 'STL mesh' : 'CAD model'}</small></span>
+                {model.id === selectedModelId && <Check size={18}/>}
+              </button>)}
+            </div>
+            <details className="advanced"><summary>Advanced</summary>
+              <button onClick={() => { setSheet(null); setTerminal(true) }}>Open workspace terminal</button>
+            </details>
+          </>}
+          {sheet === 'parts' && currentManifest && <>
+            <div className="rows">
+              <button onClick={() => { selectViewport(null, null); setSheet(null) }}><Layers size={20}/><span>Whole model<small>{dimensions(currentManifest.bounds.size)}</small></span>{!selection && <Check size={18}/>}</button>
+              {currentManifest.features.map(feature => {
+                const hidden = hiddenBodies.has(feature.id)
+                return <div key={feature.id} className="part-row">
+                  <button className="part-select" disabled={hidden} onClick={() => {
+                    selectViewport(feature.id, null)
+                    setSelectionMode('body')
+                    setSheet(null)
+                  }}>
+                    <span className="swatch" style={{ background: appearance.bodies[feature.id] || feature.color }}/>
+                    <span>{feature.name}<small>{dimensions(feature.bounds.size)}{feature.volume != null && ' · ' + Number(feature.volume.toFixed(1)).toLocaleString() + ' mm³'}</small></span>
+                    {selectedItems.some(item => item.featureId === feature.id) && <Check size={18}/>}
+                  </button>
+                  <button className="part-visibility" aria-label={`${hidden ? 'Show' : 'Hide'} ${feature.name}`} onClick={() => toggleBody(feature.id)}>
+                    {hidden ? <EyeOff size={20}/> : <Eye size={20}/>}
+                  </button>
+                </div>
+              })}
+            </div>
+            {hiddenBodies.size > 0 && <button className="restore-parts" onClick={() => changeVisibility(new Set(), true)}><Eye size={17}/>Show all bodies</button>}
+            {selectedFace && <p>{selectedFace.name} · {selectedFace.surfaceType} · {selectedFace.area.toFixed(1)} mm²</p>}
+            <p className="help">Tap an eye to hide or show a body. Hold a part in the viewer to isolate it. Exports include all bodies.</p>
+          </>}
+          {sheet === 'share' && currentManifest && <div className="rows">
+            {!currentManifest.meshOnly && <a onClick={handleExport} href={`/generated/models/${selectedModelId}/model.step`} download={`${selectedModelId}.step`}><FileBox/><span>STEP<small>Editable CAD geometry</small></span></a>}
+            <a onClick={handleExport} href={`/generated/models/${selectedModelId}/model.stl`} download={`${selectedModelId}.stl`}><Box/><span>STL<small>Complete mesh</small></span></a>
+            {currentManifest.partsArchive && <a onClick={handleExport} href={currentManifest.partsArchive} download={`${selectedModelId}-parts.zip`}><Package/><span>Parts ZIP<small>Individual parts for printing</small></span></a>}
+          </div>}
+        </div>
+      </dialog>
     </main>
   )
 }
 
-function Measurement({ label, value }: { label: string; value: string }) {
-  return <div className="measurement"><dt>{label}</dt><dd title={value}>{value}</dd></div>
+function dimensions(size: number[]) {
+  return size.map(n => Number(n.toFixed(1))).join(' × ') + ' mm'
 }
 
 export default App
-
-function BoundsReadout({ label, size, units }: { label: string; size: number[]; units: string }) {
-  return (
-    <div className="bounds-readout">
-      <div className="bounds-label" title={label}>{label}</div>
-      <dl>
-        {['X', 'Y', 'Z'].map((axis, index) => (
-          <div key={axis}><dt>{axis}</dt><dd>{size[index].toFixed(1)} <span>{units}</span></dd></div>
-        ))}
-      </dl>
-    </div>
-  )
-}

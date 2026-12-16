@@ -14,7 +14,83 @@ docker compose -f deployments/cad-workbench/compose.prod.yaml \
 
 Open `https://cad-workbench.bee-justice.ts.net` from a device on the tailnet. The app container publishes no host port. The container's workspace bind mount is the project directory, so CLI model edits and rendered previews appear in the viewer.
 
-The in-app terminal is a persistent shell inside that container. Its home directory is persistent; install the CLI agents you want there. Right-click a body or face to copy its task brief or paste it into the terminal. The task is pasted for review and is not run automatically.
+## Modeling with Codex
+
+Tap **Sign in with ChatGPT** in the message field. Copy the device code and complete
+sign-in on OpenAI’s page. Return to the app to see the connected account.
+Use the account icon to sign out. This is a shared, single-user deployment.
+Keep access restricted to trusted devices. Anyone who can reach the workbench
+can use the connected account, read conversations and change files.
+
+The picker under the message field shows the newest visible release of each GPT
+family from the signed-in account. **Automatic** follows the family marked
+as default by Codex. Choosing a family saves that choice on this device.
+The next message uses its latest release and preserves the conversation.
+The model catalog and Codex client share one daily check. It runs on the
+first idle status request after 24 hours. Live CAD previews stay independent.
+The title at the top switches CAD designs.
+
+Open the folder to create a model, import a file or switch models. Tap a body
+or face to include it in your message. Clear the selection to ask about the
+whole model. On wide screens, Codex opens beside the model. Drag the divider to
+resize it. Your device remembers the split. Use the arrow keys to adjust
+the focused divider and Enter or a double-click to reset it. Hide the
+sidebar with the top-right button or tap **Codex** to reopen it. On a
+narrow screen, use the back arrow to return to the viewer. Suggested
+prompts fill the composer for review before you send.
+Each model has its own conversation. Stop interrupts a running turn but does
+not undo edits already made. A new conversation preserves model geometry.
+
+Tap the floating eye beside a selected part to hide it. In **Parts and
+dimensions**, the eye beside each body toggles its visibility. Hold or right-click a body or face to hide the body or isolate it.
+**Fit** frames the visible geometry. **Show all** restores the assembly.
+Visibility stays with each design for this session and leaves exports intact.
+Pins on hidden bodies are excluded from chat until you show those bodies again.
+
+### Personal skills and attachments
+
+Open **Skills** beside Chat and enter a preference in one sentence, or
+edit an example. Skills are saved for the connected ChatGPT account.
+Use **Only for this design** to restrict a preference. Tap a skill to
+edit or delete it, or use its switch to pause it. Changes take effect
+on the next message. Codex considers the enabled preferences in scope,
+applies relevant ones, and gives your direct request priority. Expand
+the skill count under a reply to see what Codex reported using.
+
+Use the photo button or paste an image to attach up to four pictures.
+The browser converts each to JPEG, up to 1800 pixels on its longest side.
+Codex receives the photos with your request. Selections, pinned dimensions
+and photos move to the message after a successful send. Photos are kept in
+the shared workbench's mounted home with chat history. Clearing the chat
+removes its local photo copies. Existing Codex threads have separate history.
+Skills and messages are visible to other users of this shared workbench.
+
+### Codex runtime
+
+The image bundles the stable Codex client. While the app is in use, it checks
+the official npm registry daily and stages newer stable clients under
+`~/.form-cad/releases`. Clients switch only while idle. The app uses a separate
+Landlock sandbox helper for the network-disabled `cad_python` tool because
+this Docker environment disallows nested user namespaces. The helper does
+not select models or handle account sign-in. Codex stores credentials in its home.
+Chat summaries and thread IDs persist under the mounted home in `.form-cad/`.
+Keep the workspace private. Advanced desktop users can still open the shared
+shell from **Models → Advanced**.
+
+The viewer automatically refreshes the project you have open. A render in
+another project never switches your view. Open **Models** to move between
+drafts and rendered designs or see where Codex is working. Different projects
+can run simultaneously. Each has one active turn at a time, and Stop affects
+only the open project. The current tab remembers its project on reload.
+
+Use **Import** in the deployed app to pick a solid STEP/STP or STL file up to
+32 MB. Originals stay in `imports/` with unique IDs. STEP imports create
+`models/<id>.py` with one feature per solid. Keep the original with that source.
+STL imports assume millimetres and display a reference mesh. To replace it with
+editable geometry, create `models/<id>.py` using the same ID and render it.
+The Python model takes precedence and the original mesh stays intact.
+
+Use the share button to export the current model or its printable parts.
 
 ## CLI modeling workflow
 
@@ -37,4 +113,4 @@ npm ci
 npm run dev -- --host 0.0.0.0 --port 5175
 ```
 
-The local Vite preview does not include the container terminal. Use the Docker deployment for the complete workbench.
+The local Vite preview does not include the Codex, import or terminal services. Use the Docker deployment for the complete workbench.
