@@ -5,17 +5,33 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promis
 import os from 'node:os'
 import path from 'node:path'
 import { createCodex, latestModels } from '../codex.mjs'
+import { parseProposal, skillNotice, skillRef } from '../workbench-skills.mjs'
 
 // A local protocol peer. It never uses an account, credentials or network.
 const peer = `#!/usr/bin/env node
 import { createInterface } from 'node:readline'
-let catalogReads = 0, threads = 0, viewCount = 0
+let catalogReads = 0, threads = 0, viewCount = 0, skillThread, skillRef
 const send = data => console.log(JSON.stringify(data))
 for await (const line of createInterface({input:process.stdin})) {
   const {id,method,params} = JSON.parse(line)
   if (id == null) continue
   const reply = result => send({id,result})
   const signal = (method,params) => send({method,params})
+  if (id === 901 || id === 902) {
+    const { success, contentItems } = JSON.parse(line).result
+    const text = contentItems[0].text
+    const tool = (id, code) => send({method:'item/tool/call',id,params:{threadId:skillThread,turnId:'xyz',tool:'cad_python',arguments:{code}}})
+    const finish = text => {
+      signal('item/completed',{threadId:skillThread,item:{type:'agentMessage',text}})
+      signal('turn/completed',{threadId:skillThread,turn:{status:'completed',id:'xyz'}})
+    }
+    if (id === 901) {
+      skillRef = text.split('[')[1]?.split(']')[0]
+      if (!text.includes('] all designs: Prefer flat bases') || text.includes('Only for rack') || text.includes('Paused')) finish('Wrong skills')
+      else tool(902, 'propose_skill({"text": "Use 3 mm walls", "scope": "design"})')
+    } else finish(success ? 'Done\\n[[skills:' + skillRef + ']]' : 'Proposal failed')
+    continue
+  }
   if (id === 900) {
     signal('item/completed',{threadId:'thread-1',item:{type:'agentMessage',text:'Render images '+viewCount}})
     signal('turn/completed',{threadId:'thread-1',turn:{status:'completed',id:'xyz'}})
@@ -64,14 +80,14 @@ for await (const line of createInterface({input:process.stdin})) {
       }
       if (params.input[0].text.endsWith('check attachments')) {
         const [request, photo] = params.input
-        if (!request.text.includes('Prefer flat bases') || request.text.includes('Only for rack') ||
-            request.text.includes('Paused') || photo.type !== 'image' || !photo.url.startsWith('data:image/jpeg;base64,')) {
+        if (request.text.includes('Prefer flat bases') || !request.text.includes('1 saved skill is in scope. Call read_skills()') ||
+            photo.type !== 'image' || !photo.url.startsWith('data:image/jpeg;base64,')) {
           send({id,error:{message:'Unexpected turn context'}})
           break
         }
         reply({turn:{id:'xyz'}})
-        signal('item/completed',{threadId:params.threadId, item:{type:'agentMessage',text:'Done\\n[[skills:1]]'}})
-        signal('turn/completed',{threadId:params.threadId,turn:{status:'completed',id:'xyz'}})
+        skillThread = params.threadId
+        send({method:'item/tool/call',id:901,params:{threadId:params.threadId,turnId:'xyz',tool:'cad_python',arguments:{code:'read_skills()'}}})
         break
       }
       if (params.input[0].text.endsWith('after rollback')) {
@@ -217,16 +233,22 @@ test('sends scoped preferences and images, then keeps small attachment records a
   for (let i = 0; i < 50 && (await request('status')).progress; i++) await new Promise(resolve => setTimeout(resolve, 10))
   await server.close()
   server = createCodex(home, home, binary)
-  const { messages, skills } = await request('status')
+  const { messages, proposals } = await request('status')
   assert.deepEqual(messages[0].selection, turn.selection)
   assert.deepEqual(messages[1], { role: 'assistant', text: 'Done', used: ['Prefer flat bases'] })
+  assert.deepEqual(proposals.map(({ text, model }) => ({ text, model })), [{ text: 'Use 3 mm walls', model: 'drawer' }])
+  await assert.rejects(request('acceptSkill', { proposal: 'missing' }), /no longer available/)
+  const accepted = await request('acceptSkill', { proposal: proposals[0].id })
+  assert.deepEqual(accepted.proposals, [])
+  const skills = accepted.skills
+  assert.ok(skills.some(item => item.text === 'Use 3 mm walls' && item.model === 'drawer' && item.enabled))
   const directory = path.join(home, '.form-cad', 'photos')
   assert.equal((await readFile(path.join(directory, messages[0].photos[0]))).toString('base64'), '/9j/2Q==')
   const original = skills.find(item => item.text === skill.text)
   const edited = await request('saveSkill', { skill: { ...original, text: 'New preference' } })
   await assert.rejects(request('deleteSkill', { skill: original }), /changed elsewhere/)
   await request('deleteSkill', { skill: edited.skills.find(item => item.id === original.id) })
-  assert.equal((await request('clear')).skills.length, 2)
+  assert.equal((await request('clear')).skills.length, 3)
   assert.deepEqual(await readdir(directory), [])
 })
 
@@ -513,4 +535,22 @@ test('a rollback waits for Codex to stop and is mentioned once on the next turn'
     await send('after rollback')
     await waitForChat(server, 'bracket', chat => !chat.progress && chat.messages.at(-1).text === reply)
   }
+})
+
+test('reads skills on demand and validates suggested skills', () => {
+  const flat = { id: 'abc123-uuid', revision: 'r1', text: 'Prefer flat bases', model: null, enabled: true }
+  assert.deepEqual(skillNotice([], undefined, true), { seen: 'none', text: '' })
+  assert.match(skillNotice([], 'r1', false).text, /No saved skills are in scope now/)
+  assert.match(skillNotice([flat], undefined, true).text, /^1 saved skill is in scope\. Call read_skills/)
+  assert.match(skillNotice([flat], 'r0', false).text, /changed since you last read them/)
+  assert.equal(skillNotice([flat], 'r1', false).text, '')
+  const call = data => 'propose_skill(' + JSON.stringify(data) + ')'
+  assert.equal(parseProposal(call({ text: 'a', scope: 'all' }) + '; print(1)', [flat], []), null)
+  assert.throws(() => parseProposal('propose_skill({text: 1})', [flat], []), /JSON object/)
+  assert.throws(() => parseProposal(call({ text: 'x', scope: 'here' }), [flat], []), /scope/)
+  assert.throws(() => parseProposal(call({ text: flat.text, scope: 'all' }), [flat], []), /already saved/)
+  assert.throws(() => parseProposal(call({ text: 'y', scope: 'all', replaces: 'nope' }), [flat], []), /No skill in scope/)
+  assert.throws(() => parseProposal(call({ text: 'z', scope: 'all' }), [flat], [{ text: 'z' }]), /already suggested/)
+  assert.deepEqual(parseProposal(call({ text: 'Prefer flat bases and chamfers', scope: 'all', replaces: skillRef(flat) }), [flat], []),
+    { text: 'Prefer flat bases and chamfers', all: true, replaces: { id: flat.id, revision: flat.revision, text: flat.text } })
 })

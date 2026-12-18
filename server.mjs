@@ -330,7 +330,7 @@ async function serveCodex(request, response) {
   }
   let data
   try { data = JSON.parse(body) } catch { return fail(400, 'Invalid request.') }
-  if (!['status', 'login', 'logout', 'cancelLogin', 'send', 'retry', 'stop', 'clear', 'saveSkill', 'deleteSkill'].includes(data?.action)) {
+  if (!['status', 'login', 'logout', 'cancelLogin', 'send', 'retry', 'stop', 'clear', 'saveSkill', 'deleteSkill', 'acceptSkill', 'dismissSkill'].includes(data?.action)) {
     return fail(400, 'Unknown action.')
   }
   try {

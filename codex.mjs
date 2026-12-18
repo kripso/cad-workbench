@@ -1,7 +1,7 @@
 import { projectLibrary } from './projects.mjs'
 import { readViews, viewInput } from './cad-views.mjs'
 import { photoName, storePhotos, removePhotos } from './chat-photos.mjs'
-import { eligibleSkills, skillContext, skillReply, skillStore } from './workbench-skills.mjs'
+import { eligibleSkills, parseProposal, readSkills, skillGuide, skillNotice, skillReply, skillStore } from './workbench-skills.mjs'
 import { bundled, checkRelease } from './codex-release.mjs'
 import { cadTool, executeCad, readReference } from './cad-tool.mjs'
 import { restoreVersion, saveVersion, versionId } from './versions.mjs'
@@ -27,7 +27,8 @@ Inspect the front, top and isometric assembly images supplied with the request o
 After rendering, check the new views against the request for obvious missing features, alignment and clearance issues. Correct and re-render if needed.
 Use CAD measurements for exact dimensions and internal geometry. If views are unavailable, say so instead of claiming visual verification.
 Use photos as visual references. Never infer exact dimensions from a photo alone.
-If the request is a question, answer it without editing. Ask for missing critical dimensions when needed.`
+If the request is a question, answer it without editing. Ask for missing critical dimensions when needed.
+${skillGuide}`
 
 // A preference follows the family across releases, including 6.9 -> 6.10.
 // Preserve the provider's ordering and keep distinct, unversioned IDs intact.
@@ -97,8 +98,8 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
       const keepFirst = chat.job && chat.messages[0].requestId === chat.job.id
       expired.push(...chat.messages.splice(keepFirst ? 1 : 0, 1))
     }
-    const { threadId, messages, seenRevision, job, restored } = chat
-    const body = JSON.stringify({ threadId, messages, seenRevision, job, restored })
+    const { threadId, messages, seenRevision, job, restored, skillsSeen, proposals } = chat
+    const body = JSON.stringify({ threadId, messages, seenRevision, job, restored, skillsSeen, proposals })
     const commit = writes.then(async () => {
       await mkdir(directory, { recursive: true, mode: 0o700 })
       await writeFile(file + '.tmp', body, { mode: 0o600 })
@@ -183,6 +184,25 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
       return
     }
     const code = params.arguments?.code
+    const reply = (success, text) => { if (child === session) send({ id, result: { success, contentItems: [{ type: 'inputText', text }] } }) }
+    if (typeof code === 'string' && /^\s*read_skills\(\s*\)\s*$/.test(code)) {
+      const { seen, text } = readSkills(chat.skills ?? [])
+      chat.skillsSeen = seen
+      save(chat)
+      reply(true, text)
+      return
+    }
+    if (typeof code === 'string' && /^\s*propose_skill\(/.test(code)) {
+      let proposal
+      try { proposal = parseProposal(code, chat.skills ?? [], chat.proposals ?? []) }
+      catch (error) { reply(false, error.message); return }
+      if (!proposal) { reply(false, 'Use propose_skill({"text": "...", "scope": "design"}) as the entire code string.'); return }
+      const { text, all, replaces } = proposal
+      chat.proposals = [...chat.proposals ?? [], { id: randomUUID(), text, model: all ? null : chat.model, ...(replaces && { replaces }) }]
+      save(chat)
+      reply(true, 'Suggestion shown to the user. It is not saved unless they choose Save.')
+      return
+    }
     const reference = typeof code === 'string' && /^\s*view_reference\((["'])(https:\/\/[^"'\s]+)\1\)\s*$/.exec(code)
     if (reference) {
       chat.progress = 'Inspecting reference photo'
@@ -198,8 +218,7 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
           success = true
         }
       } catch { /* A missing or blocked photo does not prevent other research. */ }
-      const text = success ? 'Reference photo supplied to this turn.' : 'No photo available. Try a direct public image URL or a different source.'
-      if (child === session) send({ id, result: { success, contentItems: [{ type: 'inputText', text }] } })
+      reply(success, success ? 'Reference photo supplied to this turn.' : 'No photo available. Try a direct public image URL or a different source.')
       return
     }
     chat.progress = /render/.test(code) ? 'Rendering preview' : /validate/.test(code) ? 'Checking geometry' : 'Working on the model'
@@ -380,7 +399,9 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
         chat.loaded = true
       }
       const rollback = chat.restored ? '\nThe user rolled this model back to an earlier version. Read the source again before editing.' : ''
-      const input = [{ type: 'text', text: 'Model ID: ' + chat.model + '\n' + context + rollback + '\n' + skillContext(chat.skills) + '\nUser request: ' + (text || 'Inspect the attached reference photos and ask what I want to do before editing.') }]
+      const seen = chat.skillsSeen
+      const notice = skillNotice(chat.skills ?? [], seen, !chat.previousThread)
+      const input = [{ type: 'text', text: 'Model ID: ' + chat.model + '\n' + context + rollback + '\n' + notice.text + '\nUser request: ' + (text || 'Inspect the attached reference photos and ask what I want to do before editing.') }]
       const snapshot = await readViews(workspace, chat.model, chat.seenRevision)
       if (snapshot) input.push(...viewInput(snapshot))
       for (const url of photos) input.push({ type: 'image', url })
@@ -397,6 +418,8 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
       if (signal.aborted) return
       chat.turnId = turn.id
       chat.restored = undefined
+      // Only a started turn delivers the notice. A read_skills() call may already have updated this.
+      if (chat.skillsSeen === seen) chat.skillsSeen = notice.seen
       if (snapshot) chat.seenRevision = snapshot.revision
       save(chat)
     } catch (error) {
@@ -450,7 +473,7 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
     } finally { changing.delete(chat) }
   }
 
-  async function action({ action, model, requestId, includeDrafts, text, context, codexModel, codexFamily, skill, photos = [], selection = [] }) {
+  async function action({ action, model, requestId, includeDrafts, text, context, codexModel, codexFamily, skill, proposal, photos = [], selection = [] }) {
     validateModel(model)
     if (action === 'status') updateWhenIdle()
     if (action === 'send' && requestId === undefined) requestId = randomUUID()
@@ -491,6 +514,16 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
         } else if (action === 'saveSkill' || action === 'deleteSkill') {
           if (!preferences) throw new Error('Sign in with ChatGPT to manage personal skills.')
           await preferences.change(action, skill, model)
+        } else if (action === 'acceptSkill' || action === 'dismissSkill') {
+          const suggestion = chat.proposals?.find(item => item.id === proposal)
+          if (!suggestion) throw new Error('This suggestion is no longer available.')
+          if (action === 'acceptSkill') {
+            if (!preferences) throw new Error('Sign in with ChatGPT to manage personal skills.')
+            const { id, revision } = suggestion.replaces ?? {}
+            await preferences.change('saveSkill', { id, revision, text: suggestion.text, model: suggestion.model, enabled: true }, model)
+          }
+          chat.proposals = chat.proposals.filter(item => item !== suggestion)
+          await save(chat)
         } else if (action === 'send' && !chat.messages.some(item => item.requestId === requestId)) {
           if (typeof requestId !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(requestId)) throw new Error('Invalid request ID.')
           if (!account) throw new Error('Sign in to Codex first.')
@@ -527,6 +560,8 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
           chat.threadId = null
           chat.restored = undefined
           chat.seenRevision = null
+          chat.skillsSeen = undefined
+          chat.proposals = []
           chat.loaded = false
           await removePhotos(directory, chat.messages)
           chat.messages = []
@@ -534,7 +569,7 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
         }
       } finally { changing.delete(key) }
     }
-    return { model, account, authError, skills: await preferences?.read() ?? null, codexModels: await availableModels(), login: login && { code: login.userCode, url: login.verificationUrl },
+    return { model, account, authError, skills: await preferences?.read() ?? null, proposals: chat.proposals ?? [], codexModels: await availableModels(), login: login && { code: login.userCode, url: login.verificationUrl },
       savedDrafts: includeDrafts && account ? await savedDrafts() : undefined,
       runningModels: Array.from(active, job => job.model), progress: active.has(chat) ? chat.progress : null,
       retryId: !active.has(chat) ? chat.job?.id : undefined,
