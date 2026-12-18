@@ -9,8 +9,9 @@ This project is driven by any CLI coding agent. The browser is a viewer; model s
 3. Use build123d for all exact geometry and boolean operations. Keep feature shapes valid and use millimetres.
 4. Run `uv run cad validate <model-id>` to check the BREP geometry.
 5. Run `uv run cad render <model-id>` to regenerate STEP, native BREP, STL, glTF, per-face meshes, and the viewer manifest. Run `uv run cad render-all` after adding a new model.
-6. The browser picker switches among rendered models. Body/Face mode chooses whether viewport clicks select an entire feature or one BREP face. Free orbit includes the underside; standard camera views are available from the viewport toolbar.
-7. Right-click a selected body or face to copy a task brief or paste it into the embedded terminal. The terminal runs inside the Docker container in `/workspace`; the user installs and signs in to whichever CLI agents they want there. Pasted tasks are not executed automatically.
+6. Each render that changes `models/<model-id>.py` saves a copy in `versions/<model-id>/`. Run `uv run cad versions <model-id>` to list them and `uv run cad restore <model-id> <version-id>` to roll back and re-render. Leave the `versions/` folder to the CLI.
+7. The browser picker switches among rendered models. Body/Face mode chooses whether viewport clicks select an entire feature or one BREP face. Free orbit includes the underside; standard camera views are available from the viewport toolbar.
+8. Right-click a selected body or face to copy a task brief or paste it into the embedded terminal. The terminal runs inside the Docker container in `/workspace`; the user installs and signs in to whichever CLI agents they want there. Pasted tasks are not executed automatically.
 
 The `tall-shoe-rack` example is a single angled, stackable module. Keep its model as one module; users stack identical copies vertically. The source parameters are at the top of `models/tall-shoe-rack.py`.
 
