@@ -56,7 +56,7 @@ export function SkillsPanel({ connection, modelName, signIn }: Props) {
       }}><Trash2 size={16}/>Delete skill</button>}
     </form> : <>
       <h3>Design preferences</h3>
-      <p>Codex uses a skill only when it fits your request. What you say in chat takes priority.</p>
+      <p>Codex looks up your skills when they could matter and may suggest new ones as you work. What you say in chat takes priority.</p>
       <button className="primary" onClick={() => edit(blank)}><Plus size={18}/>New skill</button>
       {skills.length ? <div className="skill-list">{skills.map(item => <div key={item.id} className="skill-row">
         <button className="skill-edit" onClick={() => edit(item)}>

@@ -2,8 +2,9 @@ import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import { forget, keep, restore, type Pending, type Submission } from './outbox'
 
 export type Skill = { id?: string; revision?: string; text: string; enabled: boolean; model: string | null }
-type Fields = Submission | { skill: Skill } | { requestId: string }
-type Action = 'saveSkill' | 'deleteSkill' | 'status' | 'send' | 'retry' | 'login' | 'logout' | 'cancelLogin' | 'stop' | 'clear'
+export type SkillProposal = { id: string; text: string; model: string | null; replaces?: { id: string; text: string } }
+type Fields = Submission | { skill: Skill } | { proposal: string } | { requestId: string }
+type Action = 'saveSkill' | 'deleteSkill' | 'acceptSkill' | 'dismissSkill' | 'status' | 'send' | 'retry' | 'login' | 'logout' | 'cancelLogin' | 'stop' | 'clear'
 type Chat = {
   model: string
   codexModels: { id: string; name: string; family: string; isDefault: boolean }[]
@@ -14,6 +15,7 @@ type Chat = {
   savedDrafts?: { id: string; title: string; replied: boolean }[]
   progress?: string
   skills: Skill[] | null
+  proposals?: SkillProposal[]
   retryId?: string
   messages: { requestId?: string; selection?: string[]; photos?: string[]; used?: string[]; role: 'assistant' | 'user'; text: string }[]
   partial?: string
