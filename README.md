@@ -121,6 +121,28 @@ The Python model takes precedence and the original mesh stays intact.
 
 Use the share button to export the current model or its printable parts.
 
+### Versions and rollback
+
+Tap the history button beside Share to see earlier versions of the open
+model. A version is saved each time the model renders with changed source
+and just before each Codex request, so every edit has a state to return to.
+Rendered versions show a thumbnail. Choose a version and tap **Restore** to
+replace the model source with it and render again. The model you had stays
+in the list, so a rollback can itself be undone. Stop a running Codex turn
+on that model first. Each version also remembers the body and face colours
+last used with it, and restoring brings those back. The conversation is
+unaffected, and Codex is told to read the source again on your next message.
+If a restore fails or times out, the source and colours are put back.
+
+Versions hold the Python source and its colours in `versions/<model-id>/`. The newest
+50 are kept per model, and **Delete forever** removes them with the project.
+STL reference meshes have no versions. From a shell:
+
+```sh
+uv run cad versions tall-shoe-rack
+uv run cad restore tall-shoe-rack <version-id>
+```
+
 ## CLI modeling workflow
 
 Each model lives in `models/<model-id>.py`. Its `build_model()` returns a `CADModel` containing named `CADFeature` BREP shapes.
