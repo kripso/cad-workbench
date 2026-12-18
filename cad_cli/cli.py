@@ -308,7 +308,8 @@ def render_model(source: ModelSource, *, update_catalog: bool = True) -> dict:
         for feature in model.features:
             export_stl(feature.shape, staged_features / f"{feature.id}.stl", tolerance=0.04, angular_tolerance=angle)
         BRepTools.Clean_s(assembly.wrapped)
-        export_stl(assembly, staged / "model.stl", tolerance=0.04, angular_tolerance=0.12)
+        printable = Compound([feature.shape for feature in model.features if feature.printable])
+        export_stl(printable, staged / "model.stl", tolerance=0.04, angular_tolerance=0.12)
         for feature in model.features:
             if not feature.printable:
                 continue
