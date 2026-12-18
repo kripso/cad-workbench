@@ -26,14 +26,24 @@ def copy_colors(origin: Path, destination: Path) -> None:
         destination.unlink(missing_ok=True)
 
 
-def snapshot(folder: Path, source: Path, version: str, thumbnail: Path | None = None) -> bool:
-    """Save `source` as `version` unless the newest version already matches it."""
-    content = source.read_bytes()
+def _read(path: Path) -> bytes | None:
+    return path.read_bytes() if path.is_file() else None
+
+
+def snapshot(folder: Path, source: Path, version: str, thumbnail: Path | None = None,
+             content: bytes | None = None) -> bool:
+    """Save `source` and its colours as `version` unless the newest version already matches them.
+
+    `content` is the source that was rendered, when it was read before a long render.
+    """
+    if content is None:
+        content = source.read_bytes()
     colors = source.with_suffix(".appearance.json")
     versions = list_versions(folder)
-    if versions and (folder / f"{versions[-1]}.py").read_bytes() == content:
-        # Colours picked since then belong to this same source.
-        copy_colors(colors, folder / f"{versions[-1]}.json")
+    # The viewer records its colour changes on the current version. Different
+    # colours here come from a rollback or a hand edit and deserve their own version.
+    if (versions and (folder / f"{versions[-1]}.py").read_bytes() == content
+            and _read(folder / f"{versions[-1]}.json") == _read(colors)):
         # A version saved before a request gets its picture once it is rendered.
         picture = folder / f"{versions[-1]}.png"
         if thumbnail and thumbnail.is_file() and not picture.exists():

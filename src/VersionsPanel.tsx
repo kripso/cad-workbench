@@ -2,12 +2,12 @@ import { useEffect, useState } from 'react'
 import { Box, Check, RotateCcw } from 'lucide-react'
 
 type Version = { id: string; savedAt: number; thumbnail: boolean; current: boolean }
-type Props = { model: string; working: boolean; restored: () => void }
+type Props = { model: string; revision: string; working: boolean; restored: () => void }
 
 const day = new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short' })
 const time = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' })
 
-export function VersionsPanel({ model, working, restored }: Props) {
+export function VersionsPanel({ model, revision, working, restored }: Props) {
   const [versions, setVersions] = useState<Version[]>()
   const [chosen, setChosen] = useState('')
   const [busy, setBusy] = useState(false)
@@ -24,7 +24,8 @@ export function VersionsPanel({ model, working, restored }: Props) {
       if (!controller.signal.aborted) setError('Could not load versions. Close and try again.')
     })
     return () => controller.abort()
-  }, [url])
+    // A render or a Codex turn while the sheet is open can change the list.
+  }, [url, revision, working])
 
   async function restore(version: string) {
     setBusy(true)

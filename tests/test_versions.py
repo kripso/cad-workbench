@@ -16,17 +16,14 @@ class VersionsTest(unittest.TestCase):
             colors = Path(temp) / "model.appearance.json"
             source.write_text("a")
             self.assertTrue(versions.snapshot(folder, source, f"{1:019d}", thumbnail))
-            colors.write_text("red")
             self.assertFalse(versions.snapshot(folder, source, f"{2:019d}", thumbnail))
-            self.assertEqual((folder / f"{1:019d}.json").read_text(), "red")
-            colors.unlink()
             source.write_text("b")
             self.assertTrue(versions.snapshot(folder, source, f"{3:019d}"))
             self.assertFalse(versions.snapshot(folder, source, f"{5:019d}", thumbnail))
             (folder / f"{3:019d}.png").unlink()
             self.assertEqual(versions.list_versions(folder), [f"{1:019d}", f"{3:019d}"])
             self.assertEqual(sorted(path.name for path in folder.iterdir()),
-                             [f"{1:019d}.json", f"{1:019d}.png", f"{1:019d}.py", f"{3:019d}.py"])
+                             [f"{1:019d}.png", f"{1:019d}.py", f"{3:019d}.py"])
             with mock.patch.object(versions, "KEEP", 1):
                 source.write_text("c")
                 versions.snapshot(folder, source, f"{4:019d}")
@@ -47,6 +44,7 @@ class VersionsTest(unittest.TestCase):
 
             def render(model):
                 rendered.append(model.path.read_text())
+                versions.snapshot(folder, model.path, str(len(rendered) + 1).rjust(19, "9"))
                 return {}
 
             with mock.patch.object(cli, "VERSIONS_DIR", root / "versions"):
@@ -56,13 +54,21 @@ class VersionsTest(unittest.TestCase):
                 self.assertEqual(source.path.read_text(), "old")
                 self.assertEqual(colors.read_text(), "red")
                 saved = versions.list_versions(folder)
-                self.assertEqual(len(saved), 2)
-                self.assertEqual((folder / f"{saved[-1]}.py").read_text(), "unrendered")
-                self.assertEqual((folder / f"{saved[-1]}.json").read_text(), "blue")
+                self.assertEqual([(folder / f"{item}.py").read_text() for item in saved], ["old", "unrendered", "old"])
+                self.assertEqual((folder / f"{saved[1]}.json").read_text(), "blue")
+
+                # Same source, different colours: both colour states stay in history.
+                colors.write_text("green")
+                versions.copy_colors(colors, folder / f"{saved[-1]}.json")
+                with mock.patch.object(cli, "render_model", render):
+                    cli.restore_model(source, saved[0])
+                self.assertEqual(colors.read_text(), "red")
+                saved = versions.list_versions(folder)
+                self.assertEqual([(folder / f"{item}.json").read_text() for item in saved], ["red", "blue", "green", "red"])
 
                 with mock.patch.object(cli, "render_model", side_effect=ValueError("invalid")):
                     with self.assertRaises(ValueError):
-                        cli.restore_model(source, saved[-1])
+                        cli.restore_model(source, saved[1])
                 self.assertEqual(source.path.read_text(), "old")
                 self.assertEqual(colors.read_text(), "red")
                 with self.assertRaises(ValueError):

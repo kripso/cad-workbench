@@ -265,6 +265,8 @@ def render_model(source: ModelSource, *, update_catalog: bool = True) -> dict:
         if update_catalog:
             _write_catalog(source.id)
         return metadata
+    # An edit during a long render belongs to the next version, not this one.
+    content = source.path.read_bytes()
     model = _build_model(source)
     assembly = _assembly(model)
     if not assembly.is_valid:
@@ -308,7 +310,7 @@ def render_model(source: ModelSource, *, update_catalog: bool = True) -> dict:
         files = [*staged.glob("*.png"), *staged_features.iterdir(), *staged_faces.iterdir(), staged / "model.step", staged / "model.brep", staged / "model.stl", staged / "model.glb", staged / "parts.zip"]
         _commit_files(source.id, staged, files)
 
-    snapshot(VERSIONS_DIR / source.id, source.path, revision, target_dir / "iso.png")
+    snapshot(VERSIONS_DIR / source.id, source.path, revision, target_dir / "iso.png", content)
     if update_catalog:
         _write_catalog(source.id)
     return metadata
