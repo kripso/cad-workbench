@@ -82,9 +82,15 @@ Open **Skills** beside Chat and enter a preference in one sentence, or
 edit an example. Skills are saved for the connected ChatGPT account.
 Use **Only for this design** to restrict a preference. Tap a skill to
 edit or delete it, or use its switch to pause it. Changes take effect
-on the next message. Codex considers the enabled preferences in scope,
-applies relevant ones, and gives your direct request priority. Expand
-the skill count under a reply to see what Codex reported using.
+on the next message. Skills are not sent with every message: Codex looks
+them up when they could affect a request, applies relevant ones, and gives
+your direct request priority. A message only notes that skills exist or
+changed since Codex last read them. Expand the skill count under a reply
+to see what Codex reported using.
+
+When you state a lasting preference or correct Codex in a way that will
+likely recur, it may suggest a new skill or an update to an existing one.
+The suggestion appears in the chat; nothing is saved until you tap Save.
 
 Use the photo button or paste an image to attach up to four pictures.
 The browser converts each to JPEG, up to 1800 pixels on its longest side.

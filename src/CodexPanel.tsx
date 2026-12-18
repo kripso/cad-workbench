@@ -127,7 +127,7 @@ export function CodexPanel({ connection, modelName, skillsOpen, setSkillsOpen, c
   }, [])
   useEffect(() => {
     if (stick.current && log.current) log.current.scrollTop = log.current.scrollHeight
-  }, [chat?.partial, visible.length, chat?.progress, skillsOpen])
+  }, [chat?.partial, visible.length, chat?.progress, chat?.proposals?.length, skillsOpen])
   useEffect(() => {
     if (!input.current) return
     input.current.style.height = 'auto'
@@ -181,6 +181,15 @@ export function CodexPanel({ connection, modelName, skillsOpen, setSkillsOpen, c
         </details>}
       </div>)}
       {chat?.partial && <div className="assistant">{chat.partial}</div>}
+      {chat?.proposals?.map(item => <section key={item.id} className="skill-suggestion" aria-label="Suggested skill">
+        <small><BookOpen size={14}/>{item.replaces ? 'Update a skill?' : 'Save as a skill?'} · {item.model ? 'This design' : 'All designs'}</small>
+        <p>{item.text}</p>
+        {item.replaces && <p className="replaced-skill">Replaces: {item.replaces.text}</p>}
+        <div>
+          <button className="secondary" disabled={waiting || offline} onClick={() => void act('dismissSkill', { proposal: item.id })}>Dismiss</button>
+          <button className="primary" disabled={waiting || offline || !chat.account} onClick={() => void act('acceptSkill', { proposal: item.id })}><Check size={16}/>Save</button>
+        </div>
+      </section>)}
     </div>
     <dialog className="photo-dialog" ref={photoDialog} aria-label="Photo preview" onClose={() => setPreview('')}
       onClick={event => { if (event.currentTarget === event.target) photoDialog.current?.close() }}>

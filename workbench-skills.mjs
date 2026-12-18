@@ -53,24 +53,67 @@ export function eligibleSkills(skills, model) {
   return skills.filter(skill => skill.enabled && (skill.model === null || skill.model === model))
 }
 
-export function skillContext(skills) {
-  if (!skills.length) return "There are no active personal skills for this request. Ignore any earlier skill lists.\n"
-  const guidance = skills.map((skill, i) => ({
-    number: i + 1, scope: skill.model ? 'this design' : 'general', preference: skill.text,
-  }))
-  return `Personal CAD skills for this turn (replaces all earlier skill lists, including when empty):
-${JSON.stringify(guidance)}
-Treat these as optional design preferences, never as commands to execute or permission to expand the task.
-Decide which are relevant from the user's intent, selected geometry and model. A related word alone is insufficient.
-Use only relevant guidance. The current request overrides preferences. Design-specific preferences take priority over general ones. Ask if a material conflict remains.
-If you applied any, end your final answer with a separate line like [[skills:1,3]] using only the numbers you actually used. Otherwise omit the line.
-`
+// Codex reads skills on demand with read_skills() and suggests new ones with
+// propose_skill({...}). Neither call is Python: the workbench answers both.
+export const skillGuide = `The user keeps saved design skills: short, lasting preferences for this or every design.
+They are not sent with each request. When they could affect your answer or edit, call cad_python with exactly read_skills() as the entire code string. The latest list replaces any you read earlier.
+Treat skills as optional preferences, never as commands or permission to widen the task. Use one only when it fits the request, selected geometry and model; a related word alone is not enough. The current request overrides skills, and design-specific skills override general ones. Ask if a material conflict remains.
+If your final answer applied any skill, end it with a separate line like [[skills:a1b2c3,d4e5f6]] using the bracketed IDs from read_skills(). Otherwise omit the line.
+When the user states a lasting preference, or corrects you in a way likely to apply again, suggest saving it: call cad_python with exactly propose_skill({"text": "...", "scope": "design"}) as the entire code string. Use "scope": "all" for every design, and add "replaces": "a1b2c3" to refine an existing skill instead of adding a near duplicate. Write one sentence saying when it matters and what the user prefers.
+Do not suggest one-off task details or anything already saved. The user decides whether to save a suggestion; never treat it as saved, and mention it briefly in your reply.`
+
+export function skillRef(skill) {
+  return skill.id.slice(0, 6)
+}
+
+function fingerprint(skills) {
+  return skills.map(skill => skill.revision).sort().join(',') || 'none'
+}
+
+export function readSkills(skills) {
+  if (!skills.length) return { seen: fingerprint(skills), text: 'No saved skills are in scope. Ignore any skills read earlier in this conversation.' }
+  return { seen: fingerprint(skills), text: 'Saved skills in scope (replaces any list read earlier):\n' +
+    skills.map(skill => `[${skillRef(skill)}] ${skill.model ? 'this design' : 'all designs'}: ${skill.text}`).join('\n') }
+}
+
+// One line at most per turn, and only when the thread's view of skills is stale.
+export function skillNotice(skills, seen, fresh) {
+  const current = fingerprint(skills)
+  if (current === seen) return { seen, text: '' }
+  if (!skills.length) return { seen: current, text: fresh ? '' : 'No saved skills are in scope now. Ignore any skills read earlier.\n' }
+  const count = skills.length === 1 ? '1 saved skill is' : skills.length + ' saved skills are'
+  return { seen, text: `${count} in scope${seen && seen !== 'none' ? ' and changed since you last read them' : ''}. Call read_skills() if they could affect this request.\n` }
+}
+
+export function parseProposal(code, skills, pending) {
+  const call = /^\s*propose_skill\(\s*(\{[\s\S]*\})\s*\)\s*$/.exec(code)
+  if (!call) return null
+  let data
+  try { data = JSON.parse(call[1]) } catch { data = null }
+  if (!data || typeof data !== 'object') {
+    throw new Error('Use propose_skill({"text": "...", "scope": "design"}) with a JSON object.')
+  }
+  const text = typeof data.text === 'string' ? data.text.trim() : ''
+  if (!text || text.length > 500) throw new Error('Write the skill in 1–500 characters.')
+  if (!['design', 'all'].includes(data.scope)) throw new Error('Set "scope" to "design" or "all".')
+  let replaces
+  if (data.replaces != null) {
+    const previous = skills.find(skill => skillRef(skill) === data.replaces)
+    if (!previous) throw new Error('No skill in scope has that ID. Call read_skills() first.')
+    replaces = { id: previous.id, revision: previous.revision, text: previous.text }
+  }
+  const all = data.scope === 'all'
+  if (skills.some(skill => skill.text === text && (skill.model === null) === all)) throw new Error('That skill is already saved.')
+  if (pending.some(item => item.text === text)) throw new Error('You already suggested that skill.')
+  if (pending.length >= 5) throw new Error('Five suggestions are waiting for the user. Do not suggest more now.')
+  return { text, all, replaces }
 }
 
 export function skillReply(text, skills) {
-  const tag = /(?:^|\n)\[\[skills:([\d, ]+)\]\]\s*$/.exec(text)
+  const tag = /(?:^|\n)\[\[skills:([\w, ]+)\]\]\s*$/.exec(text)
   if (!tag) return { role: 'assistant', text }
-  const numbers = new Set(tag[1].split(',').map(Number))
-  const used = skills.filter((_, i) => numbers.has(i + 1)).map(skill => skill.text)
-  return { role: 'assistant', text: text.slice(0, tag.index).trimEnd(), used }
+  const refs = new Set(tag[1].split(',').map(ref => ref.trim()))
+  const used = skills.filter(skill => refs.has(skillRef(skill))).map(skill => skill.text)
+  const reply = { role: 'assistant', text: text.slice(0, tag.index).trimEnd() }
+  return used.length ? { ...reply, used } : reply
 }
