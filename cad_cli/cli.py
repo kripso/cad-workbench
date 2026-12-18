@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 
+from OCP.BRepTools import BRepTools
 from build123d import Color, Compound, Pos, Rot, Unit, export_brep, export_gltf, export_step, export_stl
 
 from .model import CADModel
@@ -99,6 +100,8 @@ def _validate_model(model: CADModel) -> None:
         raise ValueError("Preview angular tolerance must be in (0, 1] radians")
     if not model.features:
         raise ValueError("The model needs at least one CADFeature")
+    if not any(feature.printable for feature in model.features):
+        raise ValueError("The model needs at least one printable CADFeature")
 
     seen_ids: set[str] = set()
     for feature in model.features:
@@ -107,8 +110,8 @@ def _validate_model(model: CADModel) -> None:
         if not feature.id or feature.id in seen_ids:
             raise ValueError(f"Feature names must create unique ids: {feature.name!r}")
         seen_ids.add(feature.id)
-        if not 0 <= feature.opacity <= 1:
-            raise ValueError(f"Feature {feature.name!r} opacity must be between 0 and 1")
+        if not 0 < feature.opacity <= 1:
+            raise ValueError(f"Feature {feature.name!r} opacity must be above 0 and at most 1")
         if feature.finish not in {"smooth", "pebbled", "cork"}:
             raise ValueError(f"Feature {feature.name!r} finish must be smooth, pebbled, or cork")
         if not feature.shape.is_valid:
@@ -295,8 +298,8 @@ def render_model(source: ModelSource, *, update_catalog: bool = True) -> dict:
         staged_parts.mkdir()
         export_step(assembly, staged / "model.step", unit=Unit.MM)
         export_brep(assembly, staged / "model.brep")
-        # OCCT caches triangulations. Export the lightweight viewer meshes
-        # before requesting the finer triangulation for printable STLs.
+        # OCCT reuses a shape's first triangulation, so the viewer meshes are
+        # discarded before the print files are meshed at their own angle.
         angle = model.preview_angular_tolerance
         export_gltf(assembly, staged / "model.glb", unit=Unit.MM, binary=True, linear_deflection=0.04, angular_deflection=angle)
         for feature_faces in face_records.values():
@@ -304,6 +307,7 @@ def render_model(source: ModelSource, *, update_catalog: bool = True) -> dict:
                 export_stl(face, staged_faces / f"{metadata['id']}.stl", tolerance=0.04, angular_tolerance=angle)
         for feature in model.features:
             export_stl(feature.shape, staged_features / f"{feature.id}.stl", tolerance=0.04, angular_tolerance=angle)
+        BRepTools.Clean_s(assembly.wrapped)
         export_stl(assembly, staged / "model.stl", tolerance=0.04, angular_tolerance=0.12)
         for feature in model.features:
             if not feature.printable:
