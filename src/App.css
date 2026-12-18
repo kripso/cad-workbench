@@ -358,6 +358,12 @@ svg { flex-shrink: 0; stroke-width: 1.8; }
 .skill-examples button svg:first-child { color: var(--mint); }
 .skill-examples button svg:last-child { margin-left: auto; }
 .used-skills { margin: 0; }
+.skill-suggestion { margin: 0 0 18px; padding: 13px 15px; border: 1px solid #405052; border-radius: 18px; background: #1b2528; }
+.skill-suggestion small { display: flex; align-items: center; gap: 6px; color: var(--mint); font-size: 12px; font-weight: 550; }
+.skill-suggestion p { margin: 6px 0 12px; }
+.skill-suggestion .replaced-skill { color: var(--light); font-size: 13px; text-decoration: line-through; }
+.skill-suggestion div { display: flex; gap: 8px; justify-content: flex-end; }
+.skill-suggestion button { flex: none; min-height: 38px; padding: 0 14px; }
 .used-skills summary { color: var(--mint); font-size: 13px; }
 .used-skills p { margin: 0 0 6px; }
 .sent-selection { display: grid; gap: 4px; border-bottom: 1px solid #ffffff24; padding-bottom: 7px; margin-bottom: 7px; }
