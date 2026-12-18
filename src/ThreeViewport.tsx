@@ -861,7 +861,7 @@ function applySurfaceFinish(material: THREE.MeshStandardMaterial, finish: Surfac
   material.onBeforeCompile = (shader) => {
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', '#include <common>\nvarying vec3 vCadFinishPosition;')
-      .replace('#include <project_vertex>', '#include <project_vertex>\nvCadFinishPosition = (modelMatrix * vec4(transformed, 1.0)).xyz;')
+      .replace('#include <project_vertex>', '#include <project_vertex>\nvCadFinishPosition = transformed;')
     shader.fragmentShader = shader.fragmentShader
       .replace('#include <common>', `#include <common>
 varying vec3 vCadFinishPosition;
