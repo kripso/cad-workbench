@@ -1,11 +1,12 @@
+import { acceptsGzip, lightweightManifest, previewStream, serveBodyPreview, serveFaceMeshes } from './preview-assets.mjs'
 import { photoName } from './chat-photos.mjs'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { createCodex } from './codex.mjs'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
 import { createReadStream } from 'node:fs'
-import { access, mkdir, rm, readFile, rename, stat, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, rm, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -101,15 +102,29 @@ async function serveFile(request, response, root, pathname) {
   try {
     const info = await stat(filePath)
     if (!info.isFile()) throw new Error('Not a file')
+    const extension = path.extname(filePath).toLowerCase()
+    const compressible = info.size > 1024 && ['.html', '.css', '.js', '.json', '.stl'].includes(extension)
+    const gzip = compressible && acceptsGzip(request)
+    const manifest = decoded.endsWith('/manifest.json') && root === generatedDir
+    const etag = manifest ? `W/"${info.ino}-${info.size}-${info.mtimeMs}"` : undefined
+    if (etag && request.headers['if-none-match'] === etag) {
+      response.writeHead(304, { ETag: etag, 'Cache-Control': 'private, no-cache', Vary: 'Accept-Encoding' }).end()
+      return
+    }
     response.writeHead(200, {
-      'Content-Length': info.size,
-      'Content-Type': contentTypes.get(path.extname(filePath).toLowerCase()) ?? 'application/octet-stream',
-      'Cache-Control': path.basename(filePath) === 'index.html' || decoded.endsWith('.json') ? 'no-store' : 'public, max-age=300',
+      ...(etag && { ETag: etag }),
+      ...(gzip ? { 'Content-Encoding': 'gzip' } : { 'Content-Length': info.size }),
+      ...(compressible && { Vary: 'Accept-Encoding' }),
+      'Content-Type': contentTypes.get(extension) ?? 'application/octet-stream',
+      'Cache-Control': /^\/assets\/.+-[\w-]+\.(js|css)$/.test(decoded) && root === distDir
+        ? 'public, max-age=31536000, immutable'
+        : manifest ? 'private, no-cache'
+          : path.basename(filePath) === 'index.html' || extension === '.json' ? 'no-store' : 'public, max-age=300',
       'X-Content-Type-Options': 'nosniff',
       'Referrer-Policy': 'same-origin',
     })
     if (request.method === 'HEAD') response.end()
-    else createReadStream(filePath).pipe(response)
+    else await previewStream(createReadStream(filePath), response, gzip)
   } catch {
     response.writeHead(404).end('Not found')
   }
@@ -174,7 +189,57 @@ async function serveAppearance(request, response, modelId) {
   }
 }
 
-const runImport = promisify(execFile)
+const runPython = promisify(execFile)
+let exportWorker = null
+
+async function exportMesh(request, response, model, format, search) {
+  const quality = search.get('quality')
+  const revision = search.get('revision')
+  const fail = (status, error) => appearanceReply(response, status, { error })
+  if (request.method !== 'GET' || request.headers['sec-fetch-site'] === 'cross-site') return fail(403, 'Use the workbench to export.')
+  if (!revision || !['standard', 'fine'].includes(quality)) return fail(400, 'Invalid export settings.')
+  if (exportWorker) return fail(429, 'Another export is in progress. Try again shortly.')
+
+  const directory = path.join(generatedDir, 'models', model)
+  const manifest = path.join(directory, 'manifest.json')
+  const controller = new AbortController()
+  const cancel = () => controller.abort()
+  response.once('close', cancel)
+  let temporary
+  exportWorker = controller
+  try {
+    const metadata = JSON.parse(await readFile(manifest, 'utf8'))
+    if (metadata.revision !== revision) return fail(409, 'Model updated. Reopen Share and try again.')
+    if (metadata.meshOnly && quality !== 'standard') return fail(400, 'Choose the original STL resolution.')
+    temporary = await mkdtemp(path.join(tmpdir(), 'form-export-'))
+    const output = path.join(temporary, 'model.' + format)
+    await runPython(path.join(workspaceDir, '.venv/bin/python'), [
+      '-m', 'cad_cli.mesh_export', directory, revision, quality, output,
+    ], { cwd: workspaceDir, signal: controller.signal, timeout: 180000, killSignal: 'SIGKILL' })
+    // Downloads can overlap once the memory-intensive meshing step finishes.
+    exportWorker = null
+    const latest = JSON.parse(await readFile(manifest, 'utf8'))
+    if (latest.revision !== revision) return fail(409, 'Model updated. Reopen Share and try again.')
+    const info = await stat(output)
+    response.writeHead(200, {
+      'Content-Type': format === '3mf' ? 'model/3mf' : 'model/stl',
+      'Content-Length': info.size,
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
+    })
+    await previewStream(createReadStream(output), response, false)
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      console.warn('Mesh export failed', model, quality, format, error.message.slice(-300))
+      fail(422, 'Could not prepare this print mesh. Try another export setting.')
+    }
+  } finally {
+    response.off('close', cancel)
+    if (exportWorker === controller) exportWorker = null
+    if (temporary) await rm(temporary, { recursive: true, force: true }).catch(console.error)
+  }
+}
+
 const maxUpload = 32 * 1024 * 1024
 let importing = false
 
@@ -207,7 +272,7 @@ async function importModel(request, response, filename) {
     await mkdir(directory, { recursive: true })
     await writeFile(original, Buffer.concat(chunks), { flag: 'wx' })
     saved = true
-    await runImport(path.join(workspaceDir, '.venv/bin/python'), ['-m', 'cad_cli.import_file', id, format],
+    await runPython(path.join(workspaceDir, '.venv/bin/python'), ['-m', 'cad_cli.import_file', id, format],
       { cwd: workspaceDir, timeout: 120000, killSignal: 'SIGKILL' })
     appearanceReply(response, 201, { id })
   } catch (error) {
@@ -305,12 +370,37 @@ const server = createServer(async (request, response) => {
     await importModel(request, response, requestUrl.searchParams.get('name') ?? '')
     return
   }
+  const meshRoute = /^\/api\/models\/([a-z0-9]+(?:-[a-z0-9]+)*)\/export\.(stl|3mf)$/.exec(requestUrl.pathname)
+  if (meshRoute) {
+    await exportMesh(request, response, meshRoute[1], meshRoute[2], requestUrl.searchParams)
+    return
+  }
+  const bodyPreviewRoute = /^\/api\/models\/([a-z0-9]+(?:-[a-z0-9]+)*)\/body-preview$/.exec(requestUrl.pathname)
+  if (bodyPreviewRoute) {
+    await serveBodyPreview(request, response, path.join(generatedDir, 'models', bodyPreviewRoute[1]),
+      requestUrl.searchParams.get('revision'), requestUrl.searchParams.get('quality') ?? 'light')
+    return
+  }
+  const faceMeshesRoute = /^\/api\/models\/([a-z0-9]+(?:-[a-z0-9]+)*)\/face-meshes$/.exec(requestUrl.pathname)
+  if (faceMeshesRoute) {
+    await serveFaceMeshes(request, response, path.join(generatedDir, 'models', faceMeshesRoute[1]), requestUrl.searchParams.get('revision'))
+    return
+  }
   const appearanceRoute = /^\/api\/models\/([a-z0-9]+(?:-[a-z0-9]+)*)\/appearance$/.exec(requestUrl.pathname)
   if (appearanceRoute) { await serveAppearance(request, response, appearanceRoute[1]); return }
   if (requestUrl.pathname === '/api/healthz') {
     response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
     response.end(JSON.stringify({ ok: true, terminal: Boolean(shell) }))
     return
+  }
+  const modelManifestRoute = /^\/generated\/models\/([a-z0-9]+(?:-[a-z0-9]+)*)\/manifest\.json$/.exec(requestUrl.pathname)
+  if (modelManifestRoute && request.method === 'GET' && requestUrl.searchParams.get('view') === 'auto') {
+    try {
+      const summary = await lightweightManifest(path.join(generatedDir, 'models', modelManifestRoute[1]))
+      if (summary) return appearanceReply(response, 200, summary)
+    } catch (error) {
+      return appearanceReply(response, error.code === 'ENOENT' ? 404 : 503, { error: 'Preview unavailable' })
+    }
   }
   if (requestUrl.pathname.startsWith('/generated/')) {
     await serveFile(request, response, generatedDir, requestUrl.pathname.slice('/generated'.length))
