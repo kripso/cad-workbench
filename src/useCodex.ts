@@ -1,8 +1,9 @@
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
+import { forget, keep, restore, type Pending, type Submission } from './outbox'
 
 export type Skill = { id?: string; revision?: string; text: string; enabled: boolean; model: string | null }
-type Fields = { text: string; context: string; selection: string[]; photos: string[] } | { skill: Skill }
-type Action = 'saveSkill' | 'deleteSkill' | 'status' | 'send' | 'login' | 'logout' | 'cancelLogin' | 'stop' | 'clear'
+type Fields = Submission | { skill: Skill } | { requestId: string }
+type Action = 'saveSkill' | 'deleteSkill' | 'status' | 'send' | 'retry' | 'login' | 'logout' | 'cancelLogin' | 'stop' | 'clear'
 type Chat = {
   model: string
   codexModels: { id: string; name: string; family: string; isDefault: boolean }[]
@@ -10,18 +11,20 @@ type Chat = {
   login?: { code: string; url: string }
   authError?: string
   runningModels?: string[]
+  savedDrafts?: { id: string; title: string; replied: boolean }[]
   progress?: string
   skills: Skill[] | null
-  messages: { selection?: string[]; photos?: string[]; used?: string[]; role: 'assistant' | 'user'; text: string }[]
+  retryId?: string
+  messages: { requestId?: string; selection?: string[]; photos?: string[]; used?: string[]; role: 'assistant' | 'user'; text: string }[]
   partial?: string
   error?: string
 }
 
 export function useCodex(model: string, libraryOpen: boolean) {
   // Replies can arrive out of order when switching projects during a send.
-  type ProjectState = { result?: Chat; waiting?: boolean; offline?: boolean; error?: string }
+  type ProjectState = { result?: Chat; pending?: Pending; waiting?: boolean; offline?: boolean; error?: string }
   const [projects, setProjects] = useState<Record<string, ProjectState>>({})
-  const { result, waiting = false, offline = false, error = '' } = projects[model] ?? {}
+  const { result, pending, waiting = false, offline = false, error = '' } = projects[model] ?? {}
   function update(fields: ProjectState) {
     setProjects(current => ({ ...current, [model]: { ...current[model], ...fields } }))
   }
@@ -38,26 +41,70 @@ export function useCodex(model: string, libraryOpen: boolean) {
   const serial = useRef(new Map<string, number>())
   const busy = useRef(new Set<string>())
   const chat = result
+  function discard() {
+    if (!pending || busy.current.has(model)) return
+    forget(pending)
+    update({ pending: undefined, error: '' })
+  }
+  const loaded = useRef(new Set<string>())
   async function act(action: Action, fields?: Fields) {
     if (busy.current.has(model)) return false
     const id = (serial.current.get(model) ?? 0) + 1
     serial.current.set(model, id)
+    const submission = action === 'send' && fields && 'text' in fields
+      ? pending ?? { ...fields, model, codexFamily: selectedFamily || undefined,
+          requestId: Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, '0')).join('') }
+      : undefined
+    const backup = submission && !pending ? keep(submission).then(() => true, () => false) : undefined
     if (action !== 'status') {
       busy.current.add(model)
+      if (submission) update({ pending: submission })
       update({ waiting: true, error: '' })
     }
+    let rejected = false
     try {
+      const body = JSON.stringify({ action, model, includeDrafts: libraryOpen, ...(submission ?? fields) })
       const response = await fetch('/api/codex', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action, model, codexFamily: action === 'send' ? selectedFamily || undefined : undefined, ...fields }), signal: AbortSignal.timeout(action === 'status' ? 12000 : 65000),
+        body, signal: AbortSignal.timeout(action === 'status' ? 12000 : 65000),
+        // Allow small sends to finish uploading when the app is dismissed.
+        keepalive: action === 'send' && new Blob([body]).size < 60000,
       })
       const data = await response.json()
       if (id !== serial.current.get(model)) return false
-      if (!response.ok || data.model !== model) throw new Error(data.error || 'Could not reach Codex.')
-      update({ result: data, offline: false })
+      if (!response.ok || data.model !== model) {
+        rejected = response.status >= 400 && response.status < 500
+        throw new Error(data.error || 'Could not reach Codex.')
+      }
+      const state: ProjectState = { result: data, offline: false }
+      if (submission) {
+        void Promise.resolve(backup).then(() => forget(submission))
+        state.pending = undefined
+      } else if (action === 'status') {
+        // A missing response does not imply a failed upload. Reconcile before offering a retry.
+        const items = pending ? [pending] : loaded.current.has(model) ? [] : await restore(model)
+        if (id !== serial.current.get(model)) return false
+        if (items.length > 1) loaded.current.delete(model)
+        else loaded.current.add(model)
+        if (items.length) {
+          const received = new Set((data as Chat).messages.map(item => item.requestId))
+          for (const item of items) if (received.has(item.requestId)) forget(item)
+          state.pending = items.find(item => !received.has(item.requestId))
+          if (!state.pending) state.error = ''
+        }
+      }
+      update(state)
       return true
     } catch (cause) {
       if (id !== serial.current.get(model)) return false
+      if (submission && !pending) {
+        if (!rejected) {
+          update({ offline: true })
+          return true // The recoverable copy now owns the draft until delivery is confirmed.
+        }
+        void backup?.then(() => forget(submission))
+        update({ pending: undefined })
+      }
       if (action === 'status' || cause instanceof TypeError || cause instanceof DOMException) update({ offline: true })
       else update({ error: cause instanceof Error ? cause.message : 'Please try again.' })
       return false
@@ -83,12 +130,14 @@ export function useCodex(model: string, libraryOpen: boolean) {
     void poll()
     document.addEventListener('visibilitychange', poll)
     window.addEventListener('online', poll)
+    window.addEventListener('pageshow', poll)
     return () => {
       disposed = true
       clearTimeout(timer)
       document.removeEventListener('visibilitychange', poll)
       window.removeEventListener('online', poll)
+      window.removeEventListener('pageshow', poll)
     }
   }, [model, interval, libraryOpen])
-  return { chat, waiting, error, offline, act, models, selectedModel, selectedFamily, chooseModel }
+  return { chat, pending, discard, waiting, error, offline, act, models, selectedModel, selectedFamily, chooseModel }
 }

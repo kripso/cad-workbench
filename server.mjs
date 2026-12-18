@@ -238,7 +238,7 @@ async function serveCodex(request, response) {
   }
   let data
   try { data = JSON.parse(body) } catch { return fail(400, 'Invalid request.') }
-  if (!['status', 'login', 'logout', 'cancelLogin', 'send', 'stop', 'clear', 'saveSkill', 'deleteSkill'].includes(data?.action)) {
+  if (!['status', 'login', 'logout', 'cancelLogin', 'send', 'retry', 'stop', 'clear', 'saveSkill', 'deleteSkill'].includes(data?.action)) {
     return fail(400, 'Unknown action.')
   }
   try {
@@ -264,6 +264,38 @@ const server = createServer(async (request, response) => {
       response.end(photo)
     } catch { response.writeHead(404).end() }
     return
+  }
+  if (requestUrl.pathname === '/api/projects') {
+    if (request.method !== 'POST' || !allowedOrigin || request.headers.origin !== allowedOrigin) {
+      return appearanceReply(response, 403, { error: 'Use the private workbench to manage projects.' })
+    }
+    if (request.headers['content-type'] !== 'application/json') return appearanceReply(response, 415, { error: 'Expected JSON.' })
+    try {
+      let body = ''
+      request.setEncoding('utf8')
+      for await (const chunk of request) {
+        body += chunk
+        if (body.length > 2048) return appearanceReply(response, 413, { error: 'Project name is too long.' })
+      }
+      const result = await codex.manageProject(JSON.parse(body))
+      return appearanceReply(response, 200, result)
+    } catch (error) {
+      return appearanceReply(response, 400, { error: error.code ? 'Could not update the project. Try again.' : error.message })
+    }
+  }
+  if (requestUrl.pathname === '/generated/catalog.json') {
+    try {
+      const library = await codex.projects()
+      const raw = await readFile(path.join(generatedDir, 'catalog.json'), 'utf8').catch(error => {
+        if (error.code !== 'ENOENT') throw error
+        return '{"activeModelId":"","models":[]}'
+      })
+      const catalog = JSON.parse(raw)
+      catalog.models = catalog.models.filter(model => !library.projects[model.id]?.removed)
+      return appearanceReply(response, 200, { ...catalog, library })
+    } catch {
+      return appearanceReply(response, 503, { error: 'Could not load projects.' })
+    }
   }
   if (requestUrl.pathname === '/api/codex') {
     await serveCodex(request, response).catch(() => response.destroy())
@@ -339,15 +371,16 @@ sockets.on('connection', (client) => {
 })
 
 server.listen(port, '0.0.0.0', () => {
+  void codex.recover().catch(() => console.warn('Could not check for queued requests.'))
   console.log(`FORM/CAD listening on port ${port}`)
 })
 
 function shutdown() {
   shuttingDown = true
-  codex.close()
+  const saved = codex.close()
   shell?.kill()
   for (const client of clients) client.close(1001, 'Server shutting down')
-  server.close(() => process.exit(0))
+  server.close(async () => { await saved; process.exit(0) })
 }
 
 process.on('SIGTERM', shutdown)

@@ -32,6 +32,7 @@ for await (const line of createInterface({input:process.stdin})) {
     case 'account/read': reply({account:{type:'chatgpt',email:'test@example.invalid'}}); break
     case 'thread/start':
     case 'thread/resume':
+      if (params.config?.web_search !== 'live' || params.useSearchMcp !== false) process.exit(1)
       if (params.sandbox !== 'workspace-write' || params.approvalPolicy !== 'never') process.exit(1)
       reply({thread:{id:params.threadId || 'thread-' + (++threads)}}); break
     case 'turn/steer':
@@ -39,8 +40,15 @@ for await (const line of createInterface({input:process.stdin})) {
       viewCount = params.input.filter(i => i.type === 'image' && i.url.startsWith('data:image/png;base64,')).length
       reply({turnId:'xyz'}); break
     case 'turn/start':
-      if (params.input[0].text.endsWith('first attempt') || (params.threadId === 'thread-1' && params.input[0].text.endsWith('retry'))) {
+      if (params.threadId === 'thread-1' && params.input[0].text.endsWith('first attempt')) {
         send({id,error:{message:'First turn failed'}})
+        break
+      }
+      if (params.input[0].text.endsWith('first attempt')) {
+        reply({turn:{id:'xyz'}})
+        const ok = params.input[0].text.includes('original geometry') && params.input[1]?.url === 'data:image/jpeg;base64,/9j/2Q=='
+        signal('item/completed',{threadId:params.threadId,item:{type:'agentMessage',text:ok ? 'Retried' : 'Missing input'}})
+        signal('turn/completed',{threadId:params.threadId,turn:{status:'completed',id:'xyz'}})
         break
       }
       if (params.input[0].text.endsWith('inspect views')) {
@@ -102,7 +110,7 @@ test('concurrent projects have independent streams, interruptions and history af
   await assert.rejects(request('send', 'duplicate'), /already working/)
   assert.deepEqual((await request('status')).runningModels.sort(), ['bracket', 'other'])
   assert.equal((await request('stop')).progress, null)
-  const other = await request('status', '', 'other')
+  const other = await waitForChat(server, 'other', chat => chat.partial)
   assert.deepEqual(other.messages.map(m => m.text), ['other request'])
   assert.equal(other.partial, 'Working on Model ID: other')
   assert.deepEqual(other.runningModels, ['other'])
@@ -271,9 +279,208 @@ test('retry starts a fresh thread when the first turn fails', async t => {
     await server.close()
     await rm(home, { recursive: true, force: true })
   })
-  const send = text => server.action({ model: 'drawer', action: 'send', text, context: 'body' })
-  await assert.rejects(send('first attempt'), /First turn failed/)
-  const chat = await send('retry')
-  assert.deepEqual(chat.messages.map(m => m.text), ['retry'])
-  assert.ok(chat.progress)
+  const model = 'drawer'
+  const { messages } = await server.action({ model, action: 'send', text: 'first attempt', context: 'original geometry',
+    photos: ['data:image/jpeg;base64,/9j/2Q=='], selection: ['Face 2'] })
+  const failed = await waitForChat(server, model, chat => chat.retryId)
+  assert.equal(failed.error, 'First turn failed')
+  assert.equal(failed.retryId, messages[0].requestId)
+  await server.action({ action: 'retry', model, requestId: failed.retryId })
+  const done = await waitForChat(server, model, chat => !chat.progress)
+  assert.deepEqual(done.messages.map(m => m.text), ['first attempt', 'Retried'])
+  assert.deepEqual(done.messages[0].selection, ['Face 2'])
+  assert.equal(done.retryId, undefined)
+})
+
+test('the library recovers a saved draft and reply without resuming or starting work', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'form-cad-'))
+  const binary = path.join(home, 'peer.mjs')
+  await writeFile(binary, peer, { mode: 0o700 })
+  let server = createCodex(home, home, binary)
+  t.after(async () => {
+    await server.close()
+    await rm(home, { recursive: true, force: true })
+  })
+  const model = 'design-one'
+  const text = 'Use https://example.invalid/round-box?tracking=private and finish'
+  await server.action({ model, action: 'send', text, context: 'new design' })
+  for (let i = 0; i < 50 && (await server.action({ model, action: 'status' })).progress; i++) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  await server.close()
+  server = createCodex(home, home, binary)
+  const library = () => server.action({ model: 'workspace', action: 'status', includeDrafts: true })
+  const result = await library()
+  assert.deepEqual(result.runningModels, [])
+  assert.deepEqual(result.savedDrafts, [{ id: model, title: 'Use round box and finish', replied: true }])
+  const reopened = await server.action({ model, action: 'status' })
+  assert.deepEqual(reopened.messages.map(item => item.text), [text, 'All done'])
+  assert.equal(reopened.progress, null)
+  await server.action({ model, action: 'clear' })
+  assert.deepEqual((await library()).savedDrafts, [])
+})
+
+async function waitForChat(server, model, condition) {
+  for (let i = 0; i < 120; i++) {
+    const chat = await server.action({ model, action: 'status' })
+    if (condition(chat)) return chat
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.fail('Timed out waiting for chat state')
+}
+
+test('acknowledges a saved request before Codex responds, even if the client never polls again', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'form-cad-'))
+  const binary = path.join(home, 'peer.mjs')
+  await writeFile(binary, peer.replace("case 'thread/start':", "case 'thread/start': await new Promise(resolve => setTimeout(resolve, 150))"), { mode: 0o700 })
+  let server = createCodex(home, home, binary)
+  t.after(async () => {
+    await server.close()
+    await rm(home, { recursive: true, force: true })
+  })
+  const model = 'design-upload'
+  const request = { model, action: 'send', requestId: 'original', text: 'finish', context: 'face 27' }
+  const file = path.join(home, '.form-cad', model + '.json')
+  const read = async () => JSON.parse(await readFile(file, 'utf8'))
+  const receipt = await server.action(request)
+  assert.ok(receipt.progress)
+  const saved = await read()
+  assert.equal(saved.job.context, 'face 27')
+  assert.equal(saved.messages[0].requestId, 'original')
+  // Docker Desktop's bind mount can briefly return ENOENT during a rename.
+  // Require the initial receipt above and the final reply on disk, without client polling.
+  let completed
+  for (let i = 0; i < 100; i++) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+    try { completed = await read() }
+    catch (error) { if (error.code !== 'ENOENT') throw error }
+    if (completed && !completed.job) break
+  }
+  assert.deepEqual(completed?.messages.map(item => item.text), ['finish', 'All done'])
+  await server.close()
+  server = createCodex(home, home, binary)
+  await server.recover()
+  const duplicate = await server.action(request)
+  assert.equal(duplicate.progress, null)
+  assert.deepEqual(duplicate.messages.map(item => item.text), ['finish', 'All done'])
+})
+
+test('startup runs only undispatched work and leaves ambiguous edits for explicit retry', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'form-cad-'))
+  const binary = path.join(home, 'peer.mjs')
+  await writeFile(binary, peer, { mode: 0o700 })
+  const server = createCodex(home, home, binary)
+  t.after(async () => {
+    await server.close()
+    await rm(home, { recursive: true, force: true })
+  })
+  const folder = path.join(home, '.form-cad')
+  await mkdir(folder)
+  for (const model of ['queued', 'dispatched', 'unrelated']) {
+    const job = { id: model, owner: model === 'unrelated' ? 'other@example.invalid' : 'test@example.invalid',
+      context: 'body', codexModel: 'standard', skills: [], queued: model !== 'dispatched' }
+    const messages = [{ role: 'user', text: 'finish', requestId: model, photos: [] }]
+    await writeFile(path.join(folder, model + '.json'), JSON.stringify({ job, messages }))
+  }
+  await server.recover()
+  const done = await waitForChat(server, 'queued', chat => !chat.progress)
+  assert.deepEqual(done.messages.map(item => item.text), ['finish', 'All done'])
+  for (const model of ['dispatched', 'unrelated']) {
+    const chat = await server.action({ action: 'status', model })
+    assert.equal(chat.progress, null)
+    assert.equal(chat.retryId, model)
+    assert.equal(chat.messages.length, 1)
+  }
+  await assert.rejects(server.action({ action: 'retry', requestId: 'unrelated', model: 'unrelated' }), /original account/)
+  await server.action({ action: 'retry', requestId: 'dispatched', model: 'dispatched' })
+  const retried = await waitForChat(server, 'dispatched', chat => !chat.progress)
+  assert.deepEqual(retried.messages.map(item => item.text), ['finish', 'All done'])
+})
+
+test('a failed history write neither acknowledges nor dispatches the request', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'form-cad-'))
+  const binary = path.join(home, 'peer.mjs')
+  await writeFile(binary, peer, { mode: 0o700 })
+  const server = createCodex(home, home, binary)
+  t.after(async () => {
+    await server.close()
+    await rm(home, { recursive: true, force: true })
+  })
+  const model = 'drawer'
+  await mkdir(path.join(home, '.form-cad', model + '.json.tmp'), { recursive: true })
+  await assert.rejects(server.action({ model, action: 'send', text: 'finish', context: 'body',
+    photos: ['data:image/jpeg;base64,/9j/2Q=='] }), /Could not save your request/)
+  const chat = await server.action({ action: 'status', model })
+  assert.deepEqual(chat.messages, [])
+  assert.deepEqual(chat.runningModels, [])
+  assert.deepEqual(await readdir(path.join(home, '.form-cad', 'photos')), [])
+})
+
+test('project names persist across restarts without changing geometry or conversations', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'form-cad-'))
+  const binary = path.join(home, 'peer.mjs')
+  await writeFile(binary, peer, { mode: 0o700 })
+  let server = createCodex(home, home, binary)
+  t.after(async () => {
+    await server.close()
+    await rm(home, { recursive: true, force: true })
+  })
+  const id = 'design-one'
+  await server.action({ model: id, action: 'send', text: 'finish', context: 'assembly' })
+  await waitForChat(server, id, chat => !chat.progress)
+  await Promise.all([id, 'drawer'].map(model => server.manageProject({ id: model, action: 'rename', name: '  My ' + model + '  ' })))
+  await assert.rejects(server.manageProject({ id, action: 'rename', name: '  ' }), /name/)
+  await assert.rejects(server.manageProject({ id: '../other', action: 'trash', name: 'Other' }), /Select/)
+  await server.close()
+  server = createCodex(home, home, binary)
+  const status = () => server.action({ model: id, action: 'status', includeDrafts: true })
+  assert.equal((await server.projects()).projects.drawer.name, 'My drawer')
+  const result = await status()
+  assert.equal(result.savedDrafts[0].title, 'My design-one')
+  assert.deepEqual(result.messages.map(m => m.text), ['finish', 'All done'])
+  await server.action({ model: id, action: 'send', text: 'working', context: 'body' })
+  await assert.rejects(server.manageProject({ id, action: 'trash', name: 'Draft' }), /Stop Codex/)
+  await server.action({ model: id, action: 'stop' })
+  const { projects } = await server.manageProject({ id, action: 'trash', name: 'Draft' })
+  assert.deepEqual((await status()).savedDrafts, [])
+  await assert.rejects(server.action({ model: id, action: 'send', text: 'working', context: 'body' }), /deleted/)
+  await server.manageProject({ id, action: 'restore', token: projects[id].trash })
+  assert.equal((await status()).savedDrafts[0].title, 'My design-one')
+})
+
+test('permanent deletion requires the current Trash entry and removes only its project files', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'form-cad-'))
+  const binary = path.join(home, 'peer.mjs')
+  await writeFile(binary, peer, { mode: 0o700 })
+  const server = createCodex(home, home, binary)
+  t.after(async () => {
+    await server.close()
+    await rm(home, { recursive: true, force: true })
+  })
+  const files = id => [`models/${id}.py`, `models/${id}.appearance.json`, `imports/${id}.step`,
+    `imports/${id}.stl`, `public/generated/models/${id}/manifest.json`]
+  const id = 'design-test'
+  const other = 'design-test-other'
+  for (const file of [...files(id), ...files(other)]) {
+    const target = path.join(home, file)
+    await mkdir(path.dirname(target), { recursive: true })
+    await writeFile(target, file)
+  }
+  const receipt = await server.action({ model: id, action: 'send', text: 'finish', context: 'body', photos: ['data:image/jpeg;base64,/9j/2Q=='] })
+  await waitForChat(server, id, chat => !chat.progress)
+  const trash = async () => (await server.manageProject({ id, action: 'trash', name: 'Test' })).projects[id].trash
+  await assert.rejects(server.manageProject({ id, action: 'purge' }), /Trash/)
+  const old = await trash()
+  await server.manageProject({ id, action: 'restore', token: old })
+  const token = await trash()
+  await assert.rejects(server.manageProject({ id, action: 'purge', token: old }), /Trash/)
+  for (const file of files(id)) assert.equal(await readFile(path.join(home, file), 'utf8'), file)
+  await server.manageProject({ id, action: 'purge', token })
+  const photo = receipt.messages[0].photos[0]
+  for (const file of [...files(id), `.form-cad/${id}.json`, `.form-cad/photos/${photo}`]) {
+    await assert.rejects(readFile(path.join(home, file)), { code: 'ENOENT' })
+  }
+  for (const file of files(other)) assert.equal(await readFile(path.join(home, file), 'utf8'), file)
+  assert.deepEqual((await server.action({ model: id, action: 'status' })).messages, [])
+  assert.deepEqual((await server.projects()).projects[id], { removed: true })
 })

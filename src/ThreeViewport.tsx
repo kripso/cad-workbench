@@ -76,7 +76,7 @@ interface ThreeViewportProps {
   showGrid: boolean
   onFinishMove: () => void
   onHideBody: (id: string) => void
-  onSelect: (featureId: string | null, faceId: string | null, additive: boolean) => void
+  onSelect: (featureId: string | null, faceId: string | null) => void
   onContextMenu: (selection: ViewportContext, additive: boolean) => void
   pinnedDimensions: PinnedDimension[]
   onToggleDimension: (faceId: string, edgeId: string) => void
@@ -90,6 +90,8 @@ export function ThreeViewport({ onFinishMove, visible, onHideBody, hiddenBodies,
   const [movedRevision, setMovedRevision] = useState<string | null>(null)
   const moving = selectionMode === 'move'
   const faceMode = selectionMode === 'face'
+  const [facePreview, setFacePreview] = useState<{ revision: string; failed: boolean } | null>(null)
+  const faceReady = facePreview?.revision === revision && !facePreview.failed
   const bodyButton = useRef<HTMLButtonElement>(null)
   const selectedBody = features.find(feature => feature.id === selectedFeatureId && !hiddenBodies.has(feature.id))
   const selectedBounds = useRef<THREE.Box3 | null>(null)
@@ -259,14 +261,18 @@ export function ThreeViewport({ onFinishMove, visible, onHideBody, hiddenBodies,
       const rect = renderer.domElement.getBoundingClientRect()
       pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1
       pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1
+      camera.updateMatrixWorld()
       raycaster.setFromCamera(pointer, camera)
     }
     const pick = (event: MouseEvent) => {
+      if (selectionModeRef.current === 'face' && modelGroup.userData.faceRevision !== revisionRef.current) return null
       setRay(event)
+      modelGroup.updateMatrixWorld(true)
       const hit = raycaster.intersectObjects(modelGroup.children.filter(mesh => mesh.visible), false)[0]
       if (!hit) return null
       const featureId = String(hit.object.userData.featureId)
-      const faceId = selectionModeRef.current === 'face' ? String(hit.object.userData.faceId) : null
+      const faceId = selectionModeRef.current === 'face' ? hit.object.userData.faceId as string | null : null
+      if (selectionModeRef.current === 'face' && !faceId) return null
       return { featureId, faceId, point: hit.point }
     }
 
@@ -366,7 +372,7 @@ export function ThreeViewport({ onFinishMove, visible, onHideBody, hiddenBodies,
       }
       if (selectionModeRef.current === 'move') return
       const hit = pick(event)
-      onSelectRef.current(hit?.featureId ?? null, hit?.faceId ?? null, event.shiftKey)
+      if (hit) onSelectRef.current(hit.featureId, hit.faceId)
       pointerStartRef.current = null
     }
     const onCanvasContextMenu = (event: MouseEvent) => {
@@ -577,7 +583,7 @@ export function ThreeViewport({ onFinishMove, visible, onHideBody, hiddenBodies,
           side: useFaceMeshes ? THREE.DoubleSide : THREE.FrontSide,
         })
         const mesh = new THREE.Mesh(geometry, material)
-        mesh.name = faceMode ? `${item.name} · ${item.surfaceType}` : item.name
+        mesh.name = item.name
         mesh.userData.featureId = item.featureId
         mesh.userData.faceId = item.faceId
         mesh.userData.sourceColor = item.color
@@ -601,6 +607,8 @@ export function ThreeViewport({ onFinishMove, visible, onHideBody, hiddenBodies,
         group.add(mesh)
       }
 
+      group.userData.faceRevision = useFaceMeshes ? revision : null
+      setFacePreview(useFaceMeshes ? { revision, failed: false } : null)
       const fitKey = `${revision}:${features[0]?.mesh ?? ''}`
       if (cameraFitKeyRef.current !== fitKey) {
         cameraFitKeyRef.current = fitKey
@@ -609,13 +617,15 @@ export function ThreeViewport({ onFinishMove, visible, onHideBody, hiddenBodies,
       requestRenderRef.current?.()
     }
     void loadItems().catch((error: unknown) => {
-      if (!cancelled) console.error('Could not load the CAD preview', error)
+      if (cancelled) return
+      if (useFaceMeshes) setFacePreview({ revision, failed: true })
+      console.error('Could not load the CAD preview', error)
     })
 
     return () => {
       cancelled = true
     }
-  }, [features, faces, revision, faceMode, useFaceMeshes])
+  }, [features, faces, revision, useFaceMeshes])
 
   // Keep the loaded meshes and the current orbit while changing visibility.
   useEffect(() => {
@@ -690,6 +700,7 @@ export function ThreeViewport({ onFinishMove, visible, onHideBody, hiddenBodies,
         outlineRef.current.push(outline)
       }
     }
+    requestRenderRef.current?.()
   }, [selectedFeatureId, selectedFaceId, selectedItems, appearance, features, hiddenBodies])
 
   useEffect(() => {
@@ -744,6 +755,9 @@ export function ThreeViewport({ onFinishMove, visible, onHideBody, hiddenBodies,
         aria-label={`Hide ${selectedBody.name}`} title={`Hide ${selectedBody.name}`}
         onClick={() => onHideBody(selectedBody.id)}><EyeOff size={19}/></button>}
     </div>
+    {faceMode && !faceReady && <div className="face-preview-status" role="status">
+      {facePreview?.revision === revision && facePreview.failed ? 'Could not load faces. Switch modes to retry.' : 'Loading faces…'}
+    </div>}
     {(moving || movedRevision === revision) && <div className={moving ? 'move-bar' : 'move-bar compact'}>
       {moving && <span>Drag a part · View only</span>}
       {movedRevision === revision && <button type="button" onClick={resetParts} aria-label="Reset part positions">
