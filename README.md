@@ -132,7 +132,8 @@ in the list, so a rollback can itself be undone. Stop a running Codex turn
 on that model first. Each version also remembers the body and face colours
 last used with it, and restoring brings those back. The conversation is
 unaffected, and Codex is told to read the source again on your next message.
-If a restore fails or times out, the source and colours are put back.
+A restore from the viewer renders in the same offline sandbox as Codex. If it
+fails or runs past three minutes, the source and colours are put back.
 
 Versions hold the Python source and its colours in `versions/<model-id>/`. The newest
 50 are kept per model, and **Delete forever** removes them with the project.

@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { executeCad } from './cad-tool.mjs'
 import { copyFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
@@ -65,16 +65,19 @@ export async function saveVersion(workspace, model, create = true) {
   await copyColors(colors, path.join(folder, id + '.json'))
   await writeFile(path.join(folder, id + '.tmp'), source)
   await rename(path.join(folder, id + '.tmp'), path.join(folder, id + '.py'))
+  // Keep the newest 50, as `cad render` does.
+  for (const expired of ids.slice(0, Math.max(0, ids.length - 49))) {
+    for (const suffix of ['.py', '.png', '.json']) await rm(path.join(folder, expired + suffix), { force: true })
+  }
 }
 
-function runRestore(workspace, model, version) {
-  return new Promise((resolve, reject) => {
-    execFile(path.join(workspace, '.venv/bin/python'), ['-m', 'cad_cli', 'restore', model, version],
-      { cwd: workspace, timeout: 300000, killSignal: 'SIGKILL' }, (error, _stdout, stderr) => {
-        if (error) error.message = String(stderr || error.message).slice(-500)
-        return error ? reject(error) : resolve()
-      })
-  })
+// A saved source was written by an agent. Render it in the same network-disabled
+// sandbox as its own turns, which also stops it after three minutes.
+async function runRestore(workspace, model, version) {
+  const code = 'import sys\nfrom cad_cli.cli import main\n' +
+    `sys.exit(main(["restore", ${JSON.stringify(model)}, ${JSON.stringify(version)}]))\n`
+  const result = await executeCad(workspace, code, new AbortController().signal)
+  if (!result.success) throw new Error(result.contentItems[0].text.slice(-500))
 }
 
 // The CLI restores the source and colours, then renders them. It undoes both
@@ -89,8 +92,7 @@ export async function restoreVersion(workspace, model, version, run = runRestore
     await writeFile(source, previous)
     if (previousColors) await writeFile(colors, previousColors)
     else await rm(colors, { force: true })
-    throw new Error(error.killed ? 'Restoring took too long. The model is unchanged.'
-      : 'Could not restore this version. The model is unchanged.', { cause: error })
+    throw new Error('Could not restore this version. The model is unchanged.', { cause: error })
   }
 }
 
