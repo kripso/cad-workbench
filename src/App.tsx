@@ -12,14 +12,14 @@ import {
   Layers,
   MessageCircle, PanelRightOpen,
 } from 'lucide-react'
-import { ThreeViewport } from './ThreeViewport'
 import type { CameraView, GeometrySelection, ModelAppearance, PinnedDimension, PreviewFace, SelectionMode, ViewportContext } from './ThreeViewport'
+import type { PreviewQuality } from './previewMeshes'
 import { SidebarDivider } from './SidebarDivider'
 import { Account, CodexPanel } from './CodexPanel'
 import { forget, restore } from './outbox'
 import { ProjectList, type Library } from './ProjectList'
 import { useCodex } from './useCodex'
-import { exportFile } from './exportFile'
+import { useExportFile } from './exportFile'
 import './App.css'
 
 interface FeatureInfo {
@@ -35,6 +35,7 @@ interface FeatureInfo {
 }
 
 interface ModelManifest {
+  compactPreview?: boolean
   meshOnly?: boolean
   modelId: string
   sourcePath: string
@@ -72,6 +73,7 @@ interface ContextMenuState extends ViewportContext {
   top: number
 }
 
+const ThreeViewport = lazy(() => import('./ThreeViewport').then(module => ({ default: module.ThreeViewport })))
 const Terminal = lazy(() => import('./TerminalPanel').then(module => ({ default: module.TerminalPanel })))
 
 const defaultAppearance: ModelAppearance = { bodies: {}, faces: {} }
@@ -142,17 +144,34 @@ function App() {
     return () => wideLayout.removeEventListener('change', resize)
   }, [])
   const dialog = useRef<HTMLDialogElement>(null)
+  const catalogPreview = catalog?.models.find(model => model.id === selectedModelId && model.rendered && !library.projects[model.id]?.trash)
   const customName = selectedModelId ? library.projects[selectedModelId]?.name : undefined
   const projectTitle = customName ?? (selectedModelId ? newProjects[selectedModelId] : undefined)
-  const creating = !!projectTitle
-    && !catalog?.models.some(model => model.id === selectedModelId && model.rendered)
+  const [manifest, setManifest] = useState<ModelManifest | null>(null)
+  const [detail, setDetail] = useState<ModelManifest | null>(null)
+  const [failedFaceRevision, setFailedFaceRevision] = useState<string | null>(null)
+  const [faceAttempt, retryFaces] = useState(0)
+  const projectManifest = manifest?.modelId === selectedModelId ? manifest : null
+  const exactFaces = detail?.modelId === selectedModelId && detail.revision === projectManifest?.revision ? detail.faces : undefined
+  const currentManifest = useMemo(() => projectManifest && exactFaces
+    ? { ...projectManifest, faces: exactFaces } : projectManifest, [projectManifest, exactFaces])
+  const creating = !!projectTitle && !catalogPreview && !currentManifest
+  const pendingDraft = creating && catalog !== null
   const connection = useCodex(selectedModelId || 'workspace', sheet === 'library')
   useEffect(() => {
     if (sheet && !dialog.current?.open) dialog.current?.showModal()
     if (!sheet) dialog.current?.close()
   }, [sheet])
   const [cameraMenuOpen, setCameraMenuOpen] = useState(false)
-  const [manifest, setManifest] = useState<ModelManifest | null>(null)
+  const [manifestError, setManifestError] = useState<string | null>(null)
+  const [previewQuality, setPreviewQuality] = useState<PreviewQuality>(() => {
+    try {
+      const saved = localStorage.getItem('form-cad-preview-quality')
+      if (saved === 'light' || saved === 'balanced') return saved
+    } catch { /* Storage is optional. */ }
+    return 'full'
+  })
+  const [previewAttempt, retryPreview] = useState(0)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [selectedFaceId, setSelectedFaceId] = useState<string | null>(null)
   const [selectedItems, setSelectedItems] = useState<GeometrySelection[]>([])
@@ -209,14 +228,6 @@ function App() {
     }
   }
 
-  function handleExport(event: React.MouseEvent<HTMLAnchorElement>) {
-    const standalone = window.matchMedia('(display-mode: standalone)').matches ||
-      ('standalone' in navigator && navigator.standalone)
-    if (!standalone) return
-    setSheet(null)
-    event.preventDefault()
-    void exportFile(event.currentTarget, setNotice)
-  }
   const cameraMenuRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -323,19 +334,22 @@ function App() {
   const catalogRevision = useEffectEvent((id: string) => catalog?.models.find((model) => model.id === id)?.revision)
 
   useEffect(() => {
-    if (!selectedModelId || creating) return
-    let active = true
+    if (!selectedModelId || pendingDraft) return
+    const download = new AbortController()
     let latestRevision = ''
     let fetching = false
     const refreshModel = async () => {
       if (document.hidden || fetching || (latestRevision && latestRevision === catalogRevision(selectedModelId))) return
       fetching = true
       try {
-        const response = await fetch(`/generated/models/${encodeURIComponent(selectedModelId)}/manifest.json?poll=${Date.now()}`, { cache: 'no-store', signal: AbortSignal.timeout(15000) })
-        if (!response.ok) return
+        const response = await fetch(`/generated/models/${encodeURIComponent(selectedModelId)}/manifest.json?view=auto`, {
+          cache: 'no-cache', signal: download.signal,
+        })
+        if (!response.ok) throw new Error('Preview unavailable')
         const next = await response.json() as ModelManifest
-        if (!active || next.revision === latestRevision) return
+        if (download.signal.aborted || next.revision === latestRevision) return
         const regenerated = latestRevision !== ''
+        setManifestError(null)
         latestRevision = next.revision
         if (!regenerated) {
           setContextMenu(null)
@@ -357,7 +371,7 @@ function App() {
         })
         if (regenerated) setNotice('Model updated')
       } catch {
-        // The selected model may not have been rendered yet.
+        if (!download.signal.aborted) setManifestError(selectedModelId)
       } finally {
         fetching = false
       }
@@ -367,10 +381,10 @@ function App() {
     const interval = window.setInterval(() => void refreshModel(), 1600)
     return () => {
       document.removeEventListener('visibilitychange', refreshModel)
-      active = false
+      download.abort()
       window.clearInterval(interval)
     }
-  }, [selectedModelId, creating])
+  }, [selectedModelId, pendingDraft, previewAttempt])
 
   useEffect(() => {
     if (!notice) return
@@ -378,7 +392,40 @@ function App() {
     return () => window.clearTimeout(timeout)
   }, [notice])
 
-  const currentManifest = manifest?.modelId === selectedModelId ? manifest : null
+  const viewportReady = !!currentManifest
+  const canAdjustPreview = !!(currentManifest?.compactPreview || catalog?.library)
+  const previewFailed = manifestError === selectedModelId && !!selectedModelId
+  const appearance = savedAppearance?.modelId === selectedModelId ? savedAppearance.colors : defaultAppearance
+  const needsFaces = selectionMode === 'face' || allPins.length > 0 || Object.keys(appearance.faces).length > 0
+  const detailsRevision = needsFaces && projectManifest?.compactPreview && !exactFaces
+    ? projectManifest.revision : null
+  useEffect(() => {
+    if (!detailsRevision || !selectedModelId) return
+    const controller = new AbortController()
+    const model = encodeURIComponent(selectedModelId)
+    async function fetchFaces() {
+      try {
+        const response = await fetch(`/generated/models/${model}/manifest.json`, {
+          cache: 'no-cache', signal: controller.signal,
+        })
+        if (!response.ok) throw new Error('Could not load exact face metadata')
+        const next = await response.json() as ModelManifest
+        if (controller.signal.aborted) return
+        if (next.revision !== detailsRevision) throw new Error('Model revision changed')
+        setFailedFaceRevision(null)
+        setDetail(next)
+      } catch {
+        if (!controller.signal.aborted) setFailedFaceRevision(detailsRevision)
+      }
+    }
+    void fetchFaces()
+    return () => controller.abort()
+  }, [selectedModelId, detailsRevision, faceAttempt])
+  function retryFaceDetails() {
+    setFailedFaceRevision(null)
+    retryFaces(attempt => attempt + 1)
+  }
+
   const hiddenBodies = useMemo(() => {
     const hidden = new Set(currentManifest ? hiddenByModel[currentManifest.modelId] : [])
     return new Set(currentManifest?.features.filter(part => hidden.has(part.id)).map(part => part.id))
@@ -403,7 +450,6 @@ function App() {
     ? { featureId: contextMenu.featureId, faceId: contextMenu.faceId, selections: contextMenu.selections }
     : { featureId: selectedId, faceId: selectedFaceId, selections: selectedItems }
 
-  const appearance = savedAppearance?.modelId === selectedModelId ? savedAppearance.colors : defaultAppearance
   useEffect(() => {
     if (!selectedModelId || creating) return
     let active = true
@@ -585,6 +631,10 @@ function App() {
 
   function selectModel(id: string) {
     if (selectedModelId !== id) {
+      setDetail(null)
+      setFailedFaceRevision(null)
+      setManifestError(null)
+      setCameraView('iso')
       setPhoneChat(false)
       setNotice('')
       setPinnedDimensions([])
@@ -668,14 +718,14 @@ function App() {
               <button type="button" className={selectionMode === 'body' ? 'active' : ''} aria-pressed={selectionMode === 'body'} onClick={() => {
                 setSelectionMode('body')
               }}><Box size={14} />Body</button>
-              <button type="button" disabled={!currentManifest?.faces.length} className={selectionMode === 'face' ? 'active' : ''} aria-pressed={selectionMode === 'face'} onClick={() => setSelectionMode('face')}><Circle size={13} />Face</button>
+              <button type="button" disabled={!currentManifest?.faceCount} className={selectionMode === 'face' ? 'active' : ''} aria-pressed={selectionMode === 'face'} onClick={() => setSelectionMode('face')}><Circle size={13} />Face</button>
               <button type="button" className={selectionMode === 'move' ? 'active move-toggle' : 'move-toggle'}
-                disabled={!currentManifest} aria-label="Move parts" title="Move parts in preview only" aria-pressed={selectionMode === 'move'}
+                disabled={!viewportReady} aria-label="Move parts" title="Move parts in preview only" aria-pressed={selectionMode === 'move'}
                 onClick={() => setSelectionMode(selectionMode === 'move' ? 'body' : 'move')}><Move size={15}/><span>Move</span></button>
             </div>
             <div className="view-tools">
               <button className="tool-button" type="button" aria-label="Parts and dimensions" onClick={() => setSheet('parts')}><Layers size={18}/></button>
-              <button className={`tool-button${showGrid ? ' active' : ''}`} type="button" aria-label="Toggle grid" aria-pressed={showGrid} title="Toggle grid" onClick={() => setShowGrid((current) => !current)}><Grid2X2 size={15} /></button>
+              <button className={`tool-button${showGrid ? ' active' : ''}`} type="button" aria-label="Toggle grid" disabled={!viewportReady} aria-pressed={showGrid} title="Toggle grid" onClick={() => setShowGrid((current) => !current)}><Grid2X2 size={15} /></button>
               <button className="tool-button" type="button" aria-label="Reset isometric view" title="Fit model" onClick={resetView}><Focus size={15} /></button>
               <div className="camera-menu" ref={cameraMenuRef}>
                 <button className="camera-trigger" type="button" aria-expanded={cameraMenuOpen} onClick={() => setCameraMenuOpen((open) => !open)}>{cameraView.toUpperCase()}<ChevronDown size={13} /></button>
@@ -697,39 +747,50 @@ function App() {
           <div className="viewport-stage">
             {importing && <div className="toast" role="status">Importing and preparing preview…</div>}
             {importError && <button className="import-error" role="alert" onClick={() => setImportError('')}>{importError}<X size={17} /></button>}
-            {currentManifest ? (
-              <ThreeViewport
-                visible={wide || !expanded}
-                hiddenBodies={hiddenBodies}
-                features={currentManifest.features}
-                faces={currentManifest.faces}
-                revision={currentManifest.revision}
-                onHideBody={toggleBody}
-                selectedFeatureId={selectedId}
-                selectedFaceId={selectedFaceId}
-                selectedItems={selectedItems}
-                selectionMode={selectionMode}
-                onFinishMove={() => setSelectionMode('body')}
-                fitRequest={fitRequest}
-                cameraView={cameraView}
-                showGrid={showGrid}
-                onSelect={toggleViewportSelection}
-                onContextMenu={openContextMenu}
-                appearance={appearance}
-                pinnedDimensions={pinnedDimensions}
-                onToggleDimension={toggleDimension}
-              />
+            {viewportReady ? (
+              <Suspense fallback={<div className="face-preview-status" role="status">Loading 3D preview…</div>}>
+                <ThreeViewport
+                  key={currentManifest.modelId}
+                  visible={wide || !expanded}
+                  hiddenBodies={hiddenBodies}
+                  features={currentManifest.features}
+                  faces={currentManifest.faces}
+                  revision={currentManifest.revision}
+                  compactModel={currentManifest.compactPreview || (canAdjustPreview && previewQuality !== 'full') ? currentManifest.modelId : undefined}
+                  previewQuality={canAdjustPreview ? previewQuality : 'full'}
+                  onHideBody={toggleBody}
+                  selectedFeatureId={selectedId}
+                  selectedFaceId={selectedFaceId}
+                  selectedItems={selectedItems}
+                  selectionMode={selectionMode}
+                  onFinishMove={() => setSelectionMode('body')}
+                  fitRequest={fitRequest}
+                  cameraView={cameraView}
+                  showGrid={showGrid}
+                  onSelect={toggleViewportSelection}
+                  onContextMenu={openContextMenu}
+                  appearance={appearance}
+                  pinnedDimensions={pinnedDimensions}
+                  onToggleDimension={toggleDimension}
+                />
+              </Suspense>
             ) : <div className="preview-empty"><Box size={46} strokeWidth={1.3}/>
-              <strong>{!creating ? 'Your workspace' : connection.chat?.progress || (connection.chat?.messages.length ? 'Draft · No preview yet' : 'Start with an idea')}</strong>
-              <span>{!creating ? 'Open Models to pick a design or import a file.' : connection.chat?.messages.at(-1)?.role === 'assistant' && !connection.chat.progress
-                ? 'Codex replied. Check the conversation for next steps.' : 'The first render will appear here.'}</span>
+              <strong>{creating ? connection.chat?.progress || (connection.chat?.messages.length ? 'Draft · No preview yet' : 'Start with an idea')
+                : selectedModelId ? previewFailed ? 'Preview unavailable' : 'Opening model…' : 'Your workspace'}</strong>
+              {!selectedModelId && <span>Open Models to pick a design or import a file.</span>}
+              {creating && <span>{connection.chat?.messages.at(-1)?.role === 'assistant' && !connection.chat.progress
+                ? 'Codex replied. Check the conversation for next steps.' : 'The first render will appear here.'}</span>}
+              {previewFailed && !creating && <button className="open-chat" onClick={() => {
+                setManifestError(null)
+                retryPreview(attempt => attempt + 1)
+              }}>Retry preview</button>}
               {creating && !expanded && <button className="open-chat" onClick={openConversation}>Open chat</button>}
             </div>}
 
             {currentManifest && selectionMode !== 'move' && (
               <div className="viewport-dimensions" aria-label="Model dimensions">
                 <button className="measure-chip" onClick={() => setSheet('parts')}>{size?.map(n => Number(n.toFixed(1))).join(' × ')} mm</button>
-                {pinnedDimensions.length > 0 && (
+                {currentManifest.faces.length > 0 && pinnedDimensions.length > 0 && (
                   <div className="pinned-dimensions" aria-label="Pinned edge dimensions">
                     <div className="bounds-label">PINNED EDGES · requested length</div>
                     {pinnedDimensions.map((pin) => {
@@ -756,6 +817,25 @@ function App() {
                 <EyeOff size={15}/>{hiddenBodies.size} hidden <strong>Show all</strong>
               </button>}
             </div>}
+            {detailsRevision && <div className="face-preview-status" role="status">
+              {failedFaceRevision === detailsRevision ? <>Could not load face details. <button type="button" onClick={retryFaceDetails}>Retry</button></> : 'Loading face details…'}
+            </div>}
+            {currentManifest && canAdjustPreview && selectionMode === 'body' && connected !== false && (
+              <label className="preview-quality">
+                <span>Preview</span>
+                <strong>{previewQuality === 'full' ? 'Full' : previewQuality === 'balanced' ? 'Balanced' : 'Light'}</strong>
+                <ChevronDown size={14}/>
+                <select aria-label="Preview quality" value={previewQuality} onChange={event => {
+                  const value = event.target.value as PreviewQuality
+                  setPreviewQuality(value)
+                  try { localStorage.setItem('form-cad-preview-quality', value) } catch { /* Session only. */ }
+                }}>
+                  <option value="full">Full · all triangles</option>
+                  <option value="balanced">Balanced · smaller preview</option>
+                  <option value="light">Light · lowest data</option>
+                </select>
+              </label>
+            )}
             {connected === false && <span className="preview-offline" role="status">Preview offline</span>}
             {notice && !importing && <div className="toast" role="status"><Check size={14} />{notice}</div>}
             {contextMenu && (
@@ -792,6 +872,7 @@ function App() {
       photos={photos} setPhotos={setPhotos} modelName={modelName || 'Models'} signIn={() => setSheet('account')} draft={agentRequest}
       setDraft={setAgentRequest}
       submit={submit} selection={selection} clear={() => selectViewport(null, null)}
+      pendingPins={detailsRevision && allPins.length ? { retry: failedFaceRevision === detailsRevision ? retryFaceDetails : undefined } : undefined}
       creating={creating} ready={creating || !!currentManifest} />}
       {terminal && <Suspense fallback={null}><Terminal open onClose={() => setTerminal(false)}/></Suspense>}
       <dialog ref={dialog} className="sheet" aria-labelledby="sheet-title" onCancel={() => setSheet(null)}
@@ -852,15 +933,48 @@ function App() {
             {selectedFace && <p>{selectedFace.name} · {selectedFace.surfaceType} · {selectedFace.area.toFixed(1)} mm²</p>}
             <p className="help">Tap an eye to hide or show a body. Hold a part in the viewer to isolate it. Exports include all bodies.</p>
           </>}
-          {sheet === 'share' && currentManifest && <div className="rows">
-            {!currentManifest.meshOnly && <a onClick={handleExport} href={`/generated/models/${selectedModelId}/model.step`} download={`${exportName}.step`}><FileBox/><span>STEP<small>Editable CAD geometry</small></span></a>}
-            <a onClick={handleExport} href={`/generated/models/${selectedModelId}/model.stl`} download={`${exportName}.stl`}><Box/><span>STL<small>Complete mesh</small></span></a>
-            {currentManifest.partsArchive && <a onClick={handleExport} href={currentManifest.partsArchive} download={`${exportName}-parts.zip`}><Package/><span>Parts ZIP<small>Individual parts for printing</small></span></a>}
-          </div>}
+          {sheet === 'share' && currentManifest && <SharePanel key={currentManifest.revision}
+            model={currentManifest} exportName={exportName || currentManifest.modelId}/>}
         </div>
       </dialog>
     </main>
   )
+}
+
+function SharePanel({ model, exportName }: { model: ModelManifest; exportName: string }) {
+  const [exportQuality, setExportQuality] = useState<'standard' | 'fine'>('standard')
+  const { handleExport, preparing, prepared, share, cancel, error } = useExportFile()
+  const meshExport = (format: 'stl' | '3mf') => {
+    if (format === 'stl' && (model.meshOnly || exportQuality === 'standard')) {
+      return `/generated/models/${model.modelId}/model.stl?revision=${model.revision}`
+    }
+    const quality = model.meshOnly ? 'standard' : exportQuality
+    return `/api/models/${model.modelId}/export.${format}?quality=${quality}&revision=${model.revision}`
+  }
+
+  return <>
+    {!model.meshOnly && <fieldset className="export-quality" disabled={!!preparing || !!prepared}>
+      <legend>STL &amp; 3MF quality</legend>
+      <div>
+        <button aria-pressed={exportQuality === 'standard'} onClick={() => setExportQuality('standard')}>Standard</button>
+        <button aria-pressed={exportQuality === 'fine'} onClick={() => setExportQuality('fine')}>Fine</button>
+      </div>
+      <p>{exportQuality === 'fine' ? 'Finer curves from CAD. Larger files take longer to prepare.' : 'Standard print resolution. Preview settings only affect the viewer.'}</p>
+    </fieldset>}
+    {preparing || prepared ? <div className="export-status">
+      <p role="status">{preparing ? 'Preparing ' + preparing + '…' : prepared?.file.name}</p>
+      <div className="library-actions">
+        <button className="secondary" onClick={cancel}>Cancel</button>
+        {prepared && <button className="primary" onClick={() => void share()}><Share size={18}/>Share file</button>}
+      </div>
+    </div> : <div className="rows">
+      {!model.meshOnly && <a onClick={handleExport} href={`/generated/models/${model.modelId}/model.step`} download={`${exportName}.step`}><FileBox/><span>STEP<small>Editable CAD geometry</small></span></a>}
+      <a onClick={handleExport} href={meshExport('stl')} download={`${exportName}.stl`}><Box/><span>STL<small>Complete mesh</small></span></a>
+      <a onClick={handleExport} href={meshExport('3mf')} download={`${exportName}.3mf`}><Package/><span>3MF<small>{model.meshOnly ? 'Original mesh in millimetres' : 'All solids in assembly position'}</small></span></a>
+      {model.partsArchive && <a onClick={handleExport} href={model.partsArchive} download={`${exportName}-parts.zip`}><Package/><span>Parts ZIP<small>Individual parts for printing</small></span></a>}
+    </div>}
+    {error && <p className="chat-error" role="alert">{error}</p>}
+  </>
 }
 
 function dimensions(size: number[]) {
