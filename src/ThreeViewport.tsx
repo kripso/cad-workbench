@@ -9,6 +9,7 @@ import { loadCompactBodies, loadPreviewMeshes, type PreviewQuality } from './pre
 
 export type CameraView = 'iso' | 'top' | 'bottom' | 'front' | 'back' | 'left' | 'right'
 export type SelectionMode = 'body' | 'face' | 'move'
+export type SurfaceFinish = 'smooth' | 'pebbled' | 'cork'
 
 export interface GeometrySelection {
   featureId: string
@@ -27,6 +28,8 @@ export interface PreviewFeature {
   name: string
   kind: string
   color: string
+  opacity?: number
+  finish?: SurfaceFinish
   mesh: string
 }
 
@@ -51,6 +54,8 @@ export interface PreviewFace {
   name: string
   surfaceType: string
   color: string
+  opacity?: number
+  finish?: SurfaceFinish
   area: number
   edges?: FaceEdge[]
   bounds: { min: number[]; max: number[]; size: number[] }
@@ -556,13 +561,15 @@ export function ThreeViewport({ onFinishMove, visible, onHideBody, hiddenBodies,
     const download = new AbortController()
     const group = modelGroupRef.current
     if (!group) return
-    const items: Array<{ featureId: string; faceId: string | null; name: string; surfaceType: string; color: string; mesh: string }> = !useFaceMeshes
+    const items: Array<{ featureId: string; faceId: string | null; name: string; surfaceType: string; color: string; opacity: number; finish: SurfaceFinish; mesh: string }> = !useFaceMeshes
       ? features.map((feature) => ({
         featureId: feature.id,
         faceId: null,
         name: feature.name,
         surfaceType: feature.kind,
         color: feature.color,
+        opacity: feature.opacity ?? 1,
+        finish: feature.finish ?? 'smooth',
         mesh: feature.mesh,
       }))
       : faces.map((face) => ({
@@ -571,6 +578,8 @@ export function ThreeViewport({ onFinishMove, visible, onHideBody, hiddenBodies,
         name: face.name,
         surfaceType: face.surfaceType,
         color: face.color,
+        opacity: face.opacity ?? 1,
+        finish: face.finish ?? 'smooth',
         mesh: face.mesh,
       }))
     if (items.length === 0) {
@@ -600,13 +609,18 @@ export function ThreeViewport({ onFinishMove, visible, onHideBody, hiddenBodies,
             geometry = loader.parse(buffers![index])
             geometry.computeVertexNormals()
           }
+          const opacity = item.opacity
           const material = new THREE.MeshStandardMaterial({
             color: (item.faceId ? appearanceRef.current.faces[item.faceId] : undefined) ?? appearanceRef.current.bodies[item.featureId] ?? item.color,
+            opacity,
+            transparent: opacity < 1,
+            depthWrite: opacity >= 1,
             metalness: 0.28,
             roughness: 0.4,
             emissive: new THREE.Color('#000000'),
             side: useFaceMeshes ? THREE.DoubleSide : THREE.FrontSide,
           })
+          applySurfaceFinish(material, item.finish)
           const mesh = new THREE.Mesh(geometry, material)
           mesh.name = item.name
           mesh.userData.featureId = item.featureId
@@ -812,6 +826,82 @@ function disposeMesh(mesh: THREE.Mesh) {
   const material = mesh.material
   if (Array.isArray(material)) material.forEach((entry) => entry.dispose())
   else material.dispose()
+}
+
+function applySurfaceFinish(material: THREE.MeshStandardMaterial, finish: SurfaceFinish) {
+  if (finish === 'smooth') return
+
+  const fragmentFinish = finish === 'pebbled'
+    ? `
+      float grain = cadFinishNoise(vCadFinishPosition * 2.8);
+      float height = (grain - 0.5) * 0.07
+        + (cadFinishNoise(vCadFinishPosition * 7.2) - 0.5) * 0.012;
+      diffuseColor.rgb *= 0.97 + grain * 0.06;
+      normal = cadFinishPerturbNormal(-vViewPosition, normal, height);
+    `
+    : `
+      float grain = cadFinishNoise(vCadFinishPosition * 2.2);
+      vec3 cellPosition = vCadFinishPosition * 0.78;
+      vec3 cellId = floor(cellPosition);
+      vec3 cellLocal = fract(cellPosition) - 0.5;
+      vec3 fleckCenter = vec3(
+        cadFinishHash(cellId),
+        cadFinishHash(cellId + 17.0),
+        cadFinishHash(cellId + 43.0)
+      ) - 0.5;
+      float fleckRadius = mix(0.08, 0.23, cadFinishHash(cellId + 71.0));
+      float fleck = 1.0 - smoothstep(fleckRadius * 0.65, fleckRadius, length(cellLocal - fleckCenter * 0.55));
+      float height = (grain - 0.5) * 0.045 + (fleck - 0.3) * 0.006;
+      diffuseColor.rgb *= 0.88 + grain * 0.2;
+      diffuseColor.rgb *= 1.0 - fleck * 0.58;
+      normal = cadFinishPerturbNormal(-vViewPosition, normal, height);
+    `
+
+  material.customProgramCacheKey = () => `cad-surface-finish-${finish}-v1`
+  material.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vCadFinishPosition;')
+      .replace('#include <project_vertex>', '#include <project_vertex>\nvCadFinishPosition = (modelMatrix * vec4(transformed, 1.0)).xyz;')
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `#include <common>
+varying vec3 vCadFinishPosition;
+
+float cadFinishHash(vec3 point) {
+  point = fract(point * vec3(0.1031, 0.1030, 0.0973));
+  point += dot(point, point.yzx + 33.33);
+  return fract((point.x + point.y) * point.z);
+}
+
+float cadFinishNoise(vec3 point) {
+  vec3 cell = floor(point);
+  vec3 blend = fract(point);
+  blend = blend * blend * (3.0 - 2.0 * blend);
+  float n000 = cadFinishHash(cell);
+  float n100 = cadFinishHash(cell + vec3(1.0, 0.0, 0.0));
+  float n010 = cadFinishHash(cell + vec3(0.0, 1.0, 0.0));
+  float n110 = cadFinishHash(cell + vec3(1.0, 1.0, 0.0));
+  float n001 = cadFinishHash(cell + vec3(0.0, 0.0, 1.0));
+  float n101 = cadFinishHash(cell + vec3(1.0, 0.0, 1.0));
+  float n011 = cadFinishHash(cell + vec3(0.0, 1.0, 1.0));
+  float n111 = cadFinishHash(cell + vec3(1.0, 1.0, 1.0));
+  float lower = mix(mix(n000, n100, blend.x), mix(n010, n110, blend.x), blend.y);
+  float upper = mix(mix(n001, n101, blend.x), mix(n011, n111, blend.x), blend.y);
+  return mix(lower, upper, blend.z);
+}
+
+vec3 cadFinishPerturbNormal(vec3 surfacePosition, vec3 surfaceNormal, float height) {
+  vec3 sigmaX = dFdx(surfacePosition);
+  vec3 sigmaY = dFdy(surfacePosition);
+  vec3 r1 = cross(sigmaY, surfaceNormal);
+  vec3 r2 = cross(surfaceNormal, sigmaX);
+  float determinant = dot(sigmaX, r1) * (gl_FrontFacing ? 1.0 : -1.0);
+  vec3 gradient = sign(determinant) * (dFdx(height) * r1 + dFdy(height) * r2);
+  return normalize(abs(determinant) * surfaceNormal - gradient);
+}
+`)
+      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+${fragmentFinish}`)
+  }
 }
 
 function updateHighlight(mesh: THREE.Mesh, featureSelected: boolean, faceSelected: boolean, hasFaceSelection: boolean) {

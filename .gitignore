@@ -22,6 +22,9 @@ __pycache__/
 .coverage*
 public/generated/
 versions/
+models/*
+!models/.gitkeep
+imports/
 
 # Editor directories and files
 .vscode/*

@@ -47,6 +47,22 @@ class MeshExportTest(unittest.TestCase):
             for file, data in original.items():
                 self.assertEqual(file.read_bytes(), data)
 
+    def test_print_files_leave_out_parts_marked_not_printable(self):
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            export_brep(Compound(children=[Cylinder(8, 10), Pos(30, 0, 0) * Cylinder(6, 8)]), folder / "model.brep")
+            features = [{"name": "Body", "solidCount": 1}, {"name": "Bought hinge", "solidCount": 1, "printable": False}]
+            (folder / "manifest.json").write_text(json.dumps({"revision": "1", "solidCount": 2, "features": features}))
+            output = folder / "parts.3mf"
+            export_mesh(folder, "1", "standard", output)
+            result = Mesher()
+            result.model.QueryReader("3mf").ReadFromFile(str(output))
+            self.assertEqual(result.mesh_count, 1)
+            features[0]["printable"] = False
+            (folder / "manifest.json").write_text(json.dumps({"revision": "1", "solidCount": 2, "features": features}))
+            with self.assertRaises(ValueError):
+                export_mesh(folder, "1", "standard", output)
+
     def test_mesh_only_import_keeps_original_resolution(self):
         with TemporaryDirectory() as temp:
             folder = Path(temp)

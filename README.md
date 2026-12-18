@@ -146,18 +146,20 @@ Versions hold the Python source and its colours in `versions/<model-id>/`. The n
 STL reference meshes have no versions. From a shell:
 
 ```sh
-uv run cad versions tall-shoe-rack
-uv run cad restore tall-shoe-rack <version-id>
+uv run cad versions <model-id>
+uv run cad restore <model-id> <version-id>
 ```
 
 ## CLI modeling workflow
 
-Each model lives in `models/<model-id>.py`. Its `build_model()` returns a `CADModel` containing named `CADFeature` BREP shapes.
+Each model lives in `models/<model-id>.py`. Its `build_model()` returns a `CADModel` containing named `CADFeature` BREP shapes. Models and imported files in `imports/` belong to your installation: git ignores them, and a new checkout starts with none.
+
+A feature can set `opacity` for a see-through part, `finish` (`smooth`, `pebbled` or `cork`) for its look in the viewer, and `printable=False` to keep a purchased part out of the parts ZIP and print exports. A model can set `preview_angular_tolerance` for smoother curves in the viewer.
 
 ```sh
 uv run cad models
-uv run cad validate tall-shoe-rack
-uv run cad render tall-shoe-rack
+uv run cad validate <model-id>
+uv run cad render <model-id>
 ```
 
 The viewer refreshes from `public/generated/` after each render. Exports include STEP, BREP, STL, glTF, selectable body/face meshes, and a print-oriented `parts.zip`.
