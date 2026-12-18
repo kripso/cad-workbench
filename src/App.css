@@ -468,6 +468,11 @@ svg { flex-shrink: 0; stroke-width: 1.8; }
 .project-label svg { flex: none; }
 .rows .project-more { width: 52px; align-self: stretch; justify-content: center; padding: 0; }
 .project-more[aria-expanded=true] svg { background: #39494b; border-radius: 50%; }
+.rows .version-row { display: flex; width: 100%; align-items: center; gap: 14px; padding: 10px 15px 10px 10px; }
+.version-row img, .version-row > svg:first-child { width: 72px; height: 54px; flex: none; border-radius: 10px; }
+.version-row img { object-fit: contain; background: #f3f6f8; }
+.version-row > svg:first-child { padding: 14px; background: #1b2426; }
+.version-row:disabled { opacity: .55; }
 .project-edit { padding: 0 12px 12px; }
 .project-edit p { margin: 0; padding: 6px 3px 12px; color: var(--light); font-size: 14px; line-height: 1.45; }
 .project-edit input { width: 100%; color: var(--text); background: #141b1c; border: 1px solid var(--mint); border-radius: 12px; padding: 12px; font: inherit; font-size: var(--typing-size, 17px); margin-bottom: 10px; }
@@ -476,6 +481,7 @@ svg { flex-shrink: 0; stroke-width: 1.8; }
 .rows .project-buttons .destructive { background: #442e31; }
 .rows .destructive, .rows .destructive svg, .project-edit [role=alert] { color: #ffaba5; }
 .rows .project-buttons .save-name { background: var(--mint); color: #0a2b20; }
+.rows .project-buttons .save-name svg { color: inherit; }
 .project-trash { margin-top: 12px; }
 .project-trash summary { padding: 12px 4px; cursor: pointer; color: var(--light); font-size: 15px; }
 .project-trash .rows { margin-top: 0; }

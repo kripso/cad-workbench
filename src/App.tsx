@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useEffectEvent, useMemo, useRef, useState } 
 import {
   Box,
   Upload,
-  CircleUserRound, FolderOpen, Share, Plus, FileBox, Package,
+  CircleUserRound, FolderOpen, Share, Plus, FileBox, Package, History as HistoryIcon,
   X,
   Check,
   ChevronDown,
@@ -18,6 +18,7 @@ import { SidebarDivider } from './SidebarDivider'
 import { Account, CodexPanel } from './CodexPanel'
 import { forget, restore } from './outbox'
 import { ProjectList, type Library } from './ProjectList'
+import { VersionsPanel } from './VersionsPanel'
 import { useCodex } from './useCodex'
 import { useExportFile } from './exportFile'
 import './App.css'
@@ -124,7 +125,7 @@ function App() {
     window.addEventListener('storage', syncDraft)
     return () => window.removeEventListener('storage', syncDraft)
   }, [])
-  const [sheet, setSheet] = useState<'library' | 'account' | 'share' | 'parts' | null>(null)
+  const [sheet, setSheet] = useState<'library' | 'account' | 'share' | 'parts' | 'versions' | null>(null)
   const [wide, setWide] = useState(wideLayout.matches)
   const [sidebar, setSidebar] = useState(() => {
     try { return localStorage.getItem('form-cad-sidebar') !== 'hidden' } catch { return true }
@@ -459,7 +460,7 @@ function App() {
       if (active) setSavedAppearance({ modelId: selectedModelId, colors })
     }).catch(() => {})
     return () => { active = false }
-  }, [selectedModelId, creating])
+  }, [selectedModelId, creating, projectManifest?.revision])
 
   const saveColor = async (color: string | null) => {
     if (!contextMenu || !selectedModelId) return
@@ -701,6 +702,8 @@ function App() {
         <button className="model-title" aria-label={`Switch CAD model, ${modelName || 'Models'}`} onClick={() => setSheet('library')}>
           <span>{modelName || 'Models'}</span><ChevronDown size={16}/>
         </button>
+        <button className="icon-btn" aria-label="Version history" title="Version history"
+          disabled={!currentManifest || currentManifest.meshOnly} onClick={() => setSheet('versions')}><HistoryIcon /></button>
         <button className="icon-btn" aria-label="Share model" disabled={!currentManifest} onClick={() => setSheet('share')}><Share /></button>
         <button className={`icon-btn account-icon${connection.chat?.account ? ' signed-in' : ''}`} aria-label="Codex account" onClick={() => setSheet('account')}><CircleUserRound /></button>
         {!expanded && <button className="open-chat" onClick={() => setExpanded(true)} aria-label="Open Codex chat">
@@ -878,7 +881,7 @@ function App() {
       <dialog ref={dialog} className="sheet" aria-labelledby="sheet-title" onCancel={() => setSheet(null)}
         onClick={event => { if (event.target === event.currentTarget) setSheet(null) }}>
         <div className="sheet-content">
-          <div className="sheet-head"><h2 id="sheet-title">{sheet === 'library' ? 'Models' : sheet === 'parts' ? 'Parts & dimensions' : sheet === 'account' ? 'Codex' : 'Share model'}</h2>
+          <div className="sheet-head"><h2 id="sheet-title">{sheet === 'library' ? 'Models' : sheet === 'parts' ? 'Parts & dimensions' : sheet === 'account' ? 'Codex' : sheet === 'versions' ? 'Versions' : 'Share model'}</h2>
             <button className="icon-btn" aria-label="Close" onClick={() => setSheet(null)}><X size={20}/></button>
           </div>
           {sheet === 'account' && <Account connection={connection}/>}
@@ -933,6 +936,12 @@ function App() {
             {selectedFace && <p>{selectedFace.name} · {selectedFace.surfaceType} · {selectedFace.area.toFixed(1)} mm²</p>}
             <p className="help">Tap an eye to hide or show a body. Hold a part in the viewer to isolate it. Exports include all bodies.</p>
           </>}
+          {sheet === 'versions' && currentManifest && <VersionsPanel key={currentManifest.modelId} model={currentManifest.modelId}
+            working={runningModels.includes(currentManifest.modelId)} restored={() => {
+              setSheet(current => current === 'versions' ? null : current)
+              retryPreview(attempt => attempt + 1)
+              setNotice('Version restored')
+            }}/>}
           {sheet === 'share' && currentManifest && <SharePanel key={currentManifest.revision}
             model={currentManifest} exportName={exportName || currentManifest.modelId}/>}
         </div>

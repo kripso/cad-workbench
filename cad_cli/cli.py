@@ -17,6 +17,7 @@ from types import ModuleType
 from build123d import Color, Compound, Pos, Rot, Unit, export_brep, export_gltf, export_step, export_stl
 
 from .model import CADModel
+from .versions import VERSION_ID, list_versions, snapshot
 from .views import render_views
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,6 +25,7 @@ MODELS_DIR = ROOT / "models"
 GENERATED_DIR = ROOT / "public" / "generated"
 PREVIEW_MODELS_DIR = GENERATED_DIR / "models"
 CATALOG_FILE = GENERATED_DIR / "catalog.json"
+VERSIONS_DIR = ROOT / "versions"
 DEFAULT_MODEL_ID = "tall-shoe-rack"
 
 
@@ -306,9 +308,42 @@ def render_model(source: ModelSource, *, update_catalog: bool = True) -> dict:
         files = [*staged.glob("*.png"), *staged_features.iterdir(), *staged_faces.iterdir(), staged / "model.step", staged / "model.brep", staged / "model.stl", staged / "model.glb", staged / "parts.zip"]
         _commit_files(source.id, staged, files)
 
+    snapshot(VERSIONS_DIR / source.id, source.path, revision, target_dir / "iso.png")
     if update_catalog:
         _write_catalog(source.id)
     return metadata
+
+
+def restore_model(source: ModelSource, version: str) -> dict:
+    folder = VERSIONS_DIR / source.id
+    saved = folder / f"{version}.py"
+    if source.path.suffix != ".py" or not VERSION_ID.fullmatch(version) or not saved.is_file():
+        raise ValueError(f"Model {source.id!r} has no version {version!r}. Run `uv run cad versions {source.id}`.")
+    colors = source.path.with_suffix(".appearance.json")
+    current = source.path.read_bytes()
+    current_colors = colors.read_bytes() if colors.is_file() else None
+    # Saving the current state below can prune the version being restored.
+    restored = saved.read_bytes()
+    saved_colors = folder / f"{version}.json"
+    restored_colors = saved_colors.read_bytes() if saved_colors.is_file() else None
+    # Unrendered edits and the latest colours stay recoverable after the rollback.
+    snapshot(folder, source.path, str(time.time_ns()))
+    try:
+        temporary = source.path.with_suffix(".py.tmp")
+        temporary.write_bytes(restored)
+        os.replace(temporary, source.path)
+        if restored_colors is None:
+            colors.unlink(missing_ok=True)
+        else:
+            colors.write_bytes(restored_colors)
+        return render_model(source)
+    except BaseException:
+        source.path.write_bytes(current)
+        if current_colors is None:
+            colors.unlink(missing_ok=True)
+        else:
+            colors.write_bytes(current_colors)
+        raise
 
 
 def _print_manifest(metadata: dict) -> None:
@@ -334,6 +369,11 @@ def _parser() -> argparse.ArgumentParser:
     commands.add_parser("render-all", help="render every Python model source")
     info = commands.add_parser("info", help="show information from a rendered model")
     info.add_argument("model_id", nargs="?")
+    versions = commands.add_parser("versions", help="list the saved source versions of a model, newest first")
+    versions.add_argument("model_id", nargs="?")
+    restore = commands.add_parser("restore", help="roll a model source back to a saved version and render it")
+    restore.add_argument("model_id")
+    restore.add_argument("version")
     return parser
 
 
@@ -376,6 +416,17 @@ def main(argv: list[str] | None = None) -> int:
             if not manifest.exists():
                 raise FileNotFoundError(f"Model {source.id!r} has not been rendered. Run `uv run cad render {source.id}` first.")
             _print_manifest(json.loads(manifest.read_text(encoding="utf-8")))
+            return 0
+
+        if args.command == "versions":
+            for version in reversed(list_versions(VERSIONS_DIR / source.id)):
+                saved = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(version) / 1e9))
+                print(f"{version}  {saved}")
+            return 0
+
+        if args.command == "restore":
+            _print_manifest(restore_model(source, args.version))
+            print(f"Restored version {args.version}. Viewer catalog refreshed.")
             return 0
 
         _print_manifest(render_model(source))
