@@ -74,6 +74,12 @@ for await (const line of createInterface({input:process.stdin})) {
         signal('turn/completed',{threadId:params.threadId,turn:{status:'completed',id:'xyz'}})
         break
       }
+      if (params.input[0].text.endsWith('after rollback')) {
+        reply({turn:{id:'xyz'}})
+        signal('item/completed',{threadId:params.threadId,item:{type:'agentMessage',text:'Rollback ' + params.input[0].text.includes('rolled this model back')}})
+        signal('turn/completed',{threadId:params.threadId,turn:{status:'completed',id:'xyz'}})
+        break
+      }
       if (params.input[0].text.endsWith('change model')) {
         reply({turn:{id:'xyz'}})
         signal('item/completed',{threadId:params.threadId,item:{type:'agentMessage',text:params.model}})
@@ -483,4 +489,28 @@ test('permanent deletion requires the current Trash entry and removes only its p
   for (const file of files(other)) assert.equal(await readFile(path.join(home, file), 'utf8'), file)
   assert.deepEqual((await server.action({ model: id, action: 'status' })).messages, [])
   assert.deepEqual((await server.projects()).projects[id], { removed: true })
+})
+
+test('a rollback waits for Codex to stop and is mentioned once on the next turn', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'form-cad-'))
+  const binary = path.join(home, 'peer.mjs')
+  await writeFile(binary, peer, { mode: 0o700 })
+  const restored = []
+  const server = createCodex(home, home, binary, undefined, async (...call) => { restored.push(call) })
+  t.after(async () => {
+    await server.close()
+    await rm(home, { recursive: true, force: true })
+  })
+  const version = '1000000000000000000'
+  const send = text => server.action({ model: 'bracket', action: 'send', text, context: 'body' })
+  await assert.rejects(server.restoreModel('bracket', '../1'), /Choose a version/)
+  await send('start')
+  await assert.rejects(server.restoreModel('bracket', version), /Stop Codex/)
+  await server.action({ model: 'bracket', action: 'stop' })
+  await server.restoreModel('bracket', version)
+  assert.deepEqual(restored, [[home, 'bracket', version]])
+  for (const reply of ['Rollback true', 'Rollback false']) {
+    await send('after rollback')
+    await waitForChat(server, 'bracket', chat => !chat.progress && chat.messages.at(-1).text === reply)
+  }
 })

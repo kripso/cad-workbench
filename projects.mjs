@@ -42,6 +42,7 @@ export function projectLibrary(workspace, directory) {
       // A partial filesystem failure must stay retryable, never restore half a model.
       const deleting = await save(library, id, { ...previous, deleting: true })
       await rm(path.join(workspace, 'public', 'generated', 'models', id), { recursive: true, force: true })
+      await rm(path.join(workspace, 'versions', id), { recursive: true, force: true })
       for (const suffix of ['.step', '.stl']) await rm(path.join(workspace, 'imports', id + suffix), { force: true })
       for (const suffix of ['.py', '.appearance.json']) await rm(path.join(workspace, 'models', id + suffix), { force: true })
       await removePhotos(directory, chat.messages)

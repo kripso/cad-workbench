@@ -2,6 +2,7 @@ import { acceptsGzip, lightweightManifest, previewStream, serveBodyPreview, serv
 import { photoName } from './chat-photos.mjs'
 import { homedir, tmpdir } from 'node:os'
 import { createCodex } from './codex.mjs'
+import { listVersions, saveVersion, serveThumbnail } from './versions.mjs'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
@@ -180,6 +181,8 @@ async function serveAppearance(request, response, modelId) {
       else colors[change.id] = change.color.toLowerCase()
       await writeFile(`${file}.tmp`, JSON.stringify(appearance, null, 2) + '\n')
       await rename(`${file}.tmp`, file)
+      // A rollback to the current version should bring these colours back.
+      await saveVersion(workspaceDir, modelId, false).catch(() => console.warn('Could not save colours with the version of', modelId))
       return appearance
     })
     appearanceWrites = operation.catch(() => {})
@@ -289,6 +292,29 @@ async function importModel(request, response, filename) {
 }
 
 const codex = createCodex(workspaceDir)
+
+async function serveVersions(request, response, model) {
+  const fail = (status, error) => appearanceReply(response, status, { error })
+  try {
+    if (request.method === 'POST') {
+      if (!allowedOrigin || request.headers.origin !== allowedOrigin) return fail(403, 'Use the private workbench to restore versions.')
+      if (request.headers['content-type'] !== 'application/json') return fail(415, 'Expected JSON.')
+      let body = ''
+      request.setEncoding('utf8')
+      for await (const chunk of request) {
+        body += chunk
+        if (body.length > 256) return fail(413, 'Request too large.')
+      }
+      let version
+      try { version = JSON.parse(body)?.version } catch { return fail(400, 'Invalid request.') }
+      try { await codex.restoreModel(model, version) }
+      catch (error) { return fail(error.code ? 500 : 409, error.code ? 'Could not restore this version.' : error.message) }
+    } else if (request.method !== 'GET') return fail(405, 'Use GET or POST.')
+    appearanceReply(response, 200, { versions: await listVersions(workspaceDir, model) })
+  } catch {
+    fail(500, 'Could not load versions.')
+  }
+}
 async function serveCodex(request, response) {
   const fail = (status, error) => appearanceReply(response, status, { error })
   if (request.method !== 'POST' || !allowedOrigin || request.headers.origin !== allowedOrigin) {
@@ -384,6 +410,13 @@ const server = createServer(async (request, response) => {
   const faceMeshesRoute = /^\/api\/models\/([a-z0-9]+(?:-[a-z0-9]+)*)\/face-meshes$/.exec(requestUrl.pathname)
   if (faceMeshesRoute) {
     await serveFaceMeshes(request, response, path.join(generatedDir, 'models', faceMeshesRoute[1]), requestUrl.searchParams.get('revision'))
+    return
+  }
+  const versionsRoute = /^\/api\/models\/([a-z0-9]+(?:-[a-z0-9]+)*)\/versions(?:\/(\d{19})\.png)?$/.exec(requestUrl.pathname)
+  if (versionsRoute) {
+    if (!versionsRoute[2]) await serveVersions(request, response, versionsRoute[1])
+    else if (request.method === 'GET') await serveThumbnail(response, workspaceDir, versionsRoute[1], versionsRoute[2])
+    else response.writeHead(405).end()
     return
   }
   const appearanceRoute = /^\/api\/models\/([a-z0-9]+(?:-[a-z0-9]+)*)\/appearance$/.exec(requestUrl.pathname)

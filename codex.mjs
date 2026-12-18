@@ -4,6 +4,7 @@ import { photoName, storePhotos, removePhotos } from './chat-photos.mjs'
 import { eligibleSkills, skillContext, skillReply, skillStore } from './workbench-skills.mjs'
 import { bundled, checkRelease } from './codex-release.mjs'
 import { cadTool, executeCad, readReference } from './cad-tool.mjs'
+import { restoreVersion, saveVersion, versionId } from './versions.mjs'
 import { randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
@@ -50,7 +51,7 @@ export function latestModels(items) {
 
 // One private workspace, one signed-in Codex account. Only expose CAD actions
 // to the browser. OAuth credentials and the JSON-RPC transport stay on the host.
-export function createCodex(workspace, home = homedir(), binary = bundled, runCad = executeCad) {
+export function createCodex(workspace, home = homedir(), binary = bundled, runCad = executeCad, restore = restoreVersion) {
   const directory = path.join(home, '.form-cad')
   const library = projectLibrary(workspace, directory)
   const chats = new Map()
@@ -96,8 +97,8 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
       const keepFirst = chat.job && chat.messages[0].requestId === chat.job.id
       expired.push(...chat.messages.splice(keepFirst ? 1 : 0, 1))
     }
-    const { threadId, messages, seenRevision, job } = chat
-    const body = JSON.stringify({ threadId, messages, seenRevision, job })
+    const { threadId, messages, seenRevision, job, restored } = chat
+    const body = JSON.stringify({ threadId, messages, seenRevision, job, restored })
     const commit = writes.then(async () => {
       await mkdir(directory, { recursive: true, mode: 0o700 })
       await writeFile(file + '.tmp', body, { mode: 0o600 })
@@ -378,7 +379,8 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
         chat.threadId = thread.id
         chat.loaded = true
       }
-      const input = [{ type: 'text', text: 'Model ID: ' + chat.model + '\n' + context + '\n' + skillContext(chat.skills) + '\nUser request: ' + (text || 'Inspect the attached reference photos and ask what I want to do before editing.') }]
+      const rollback = chat.restored ? '\nThe user rolled this model back to an earlier version. Read the source again before editing.' : ''
+      const input = [{ type: 'text', text: 'Model ID: ' + chat.model + '\n' + context + rollback + '\n' + skillContext(chat.skills) + '\nUser request: ' + (text || 'Inspect the attached reference photos and ask what I want to do before editing.') }]
       const snapshot = await readViews(workspace, chat.model, chat.seenRevision)
       if (snapshot) input.push(...viewInput(snapshot))
       for (const url of photos) input.push({ type: 'image', url })
@@ -387,10 +389,14 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
       job.queued = false
       await save({ ...chat, threadId: chat.previousThread })
       if (signal.aborted) return
+      // Keep the state before this request so its edits can be rolled back.
+      await saveVersion(workspace, chat.model).catch(() => console.warn('Could not save a version of', chat.model))
+      if (signal.aborted) return
       chat.progress = 'Thinking'
       const { turn } = await rpc('turn/start', { threadId: chat.threadId, model: codexModel, environments: [], input })
       if (signal.aborted) return
       chat.turnId = turn.id
+      chat.restored = undefined
       if (snapshot) chat.seenRevision = snapshot.revision
       save(chat)
     } catch (error) {
@@ -422,6 +428,25 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
       const result = await library.change(data, chat)
       if (data.action === 'purge') chats.delete(model)
       return result
+    } finally { changing.delete(chat) }
+  }
+
+  async function restoreModel(model, version) {
+    validateModel(model)
+    if (typeof version !== 'string' || !versionId.test(version)) throw new Error('Choose a version.')
+    const chat = await load(model)
+    if (active.has(chat)) throw new Error('Stop Codex on this model before restoring a version.')
+    if (changing.has(chat)) throw new Error('Please wait for the current request.')
+    changing.add(chat)
+    try {
+      const entry = (await library.read()).projects[model]
+      if (entry?.trash || entry?.removed) throw new Error('This project has been deleted.')
+      await restore(workspace, model, version)
+      // Any existing thread still remembers the newer source.
+      if (chat.threadId) {
+        chat.restored = true
+        await save(chat)
+      }
     } finally { changing.delete(chat) }
   }
 
@@ -500,6 +525,7 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
           await save({ model, messages: [] })
           chat.job = null
           chat.threadId = null
+          chat.restored = undefined
           chat.seenRevision = null
           chat.loaded = false
           await removePhotos(directory, chat.messages)
@@ -531,7 +557,7 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
     }
   }
 
-  return { action, recover, manageProject, projects: library.read, close: () => {
+  return { action, recover, manageProject, restoreModel, projects: library.read, close: () => {
     for (const chat of active) chat.controller.abort()
     active.clear()
     child?.kill()
