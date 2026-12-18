@@ -33,8 +33,8 @@ class ModelOptionsTest(unittest.TestCase):
                 source = cli.ModelSource("pin", root / "models" / "pin.py")
                 source.path.parent.mkdir()
                 source.path.write_text(
-                    "from build123d import Cylinder\nfrom cad_cli import CADFeature, CADModel\n"
-                    f"def build_model():\n    return CADModel('Pin', [CADFeature('Pin', Cylinder(10, 20))], preview_angular_tolerance={angle})\n")
+                    "from build123d import Cylinder, Pos, Sphere\nfrom cad_cli import CADFeature, CADModel\n"
+                    f"def build_model():\n    return CADModel('Pin', [CADFeature('Pin', Cylinder(10, 20)), CADFeature('Bought ball', Pos(40, 0, 0) * Sphere(8), printable=False)], preview_angular_tolerance={angle})\n")
                 with mock.patch.multiple(cli, ROOT=root, PREVIEW_MODELS_DIR=root / "out", VERSIONS_DIR=root / "versions"):
                     cli.render_model(source, update_catalog=False)
                 with zipfile.ZipFile(root / "out/pin/parts.zip") as parts:
@@ -43,6 +43,7 @@ class ModelOptionsTest(unittest.TestCase):
         (coarse, coarse_model, coarse_part), (preview, model, part) = counts
         self.assertLess(coarse, preview)
         self.assertEqual((coarse_model, coarse_part), (model, part))
+        self.assertEqual(model, part)
 
 
 if __name__ == "__main__":

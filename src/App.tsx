@@ -978,8 +978,8 @@ function SharePanel({ model, exportName }: { model: ModelManifest; exportName: s
       </div>
     </div> : <div className="rows">
       {!model.meshOnly && <a onClick={handleExport} href={`/generated/models/${model.modelId}/model.step`} download={`${exportName}.step`}><FileBox/><span>STEP<small>Editable CAD geometry</small></span></a>}
-      <a onClick={handleExport} href={meshExport('stl')} download={`${exportName}.stl`}><Box/><span>STL<small>Complete mesh</small></span></a>
-      <a onClick={handleExport} href={meshExport('3mf')} download={`${exportName}.3mf`}><Package/><span>3MF<small>{model.meshOnly ? 'Original mesh in millimetres' : 'All solids in assembly position'}</small></span></a>
+      <a onClick={handleExport} href={meshExport('stl')} download={`${exportName}.stl`}><Box/><span>STL<small>{model.meshOnly ? 'Complete mesh' : 'Printable parts in one mesh'}</small></span></a>
+      <a onClick={handleExport} href={meshExport('3mf')} download={`${exportName}.3mf`}><Package/><span>3MF<small>{model.meshOnly ? 'Original mesh in millimetres' : 'Printable solids in assembly position'}</small></span></a>
       {model.partsArchive && <a onClick={handleExport} href={model.partsArchive} download={`${exportName}-parts.zip`}><Package/><span>Parts ZIP<small>Individual parts for printing</small></span></a>}
     </div>}
     {error && <p className="chat-error" role="alert">{error}</p>}
