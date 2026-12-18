@@ -309,6 +309,7 @@ async function serveVersions(request, response, model) {
       try { version = JSON.parse(body)?.version } catch { return fail(400, 'Invalid request.') }
       try { await codex.restoreModel(model, version) }
       catch (error) { return fail(error.code ? 500 : 409, error.code ? 'Could not restore this version.' : error.message) }
+      return appearanceReply(response, 200, { restored: true })
     } else if (request.method !== 'GET') return fail(405, 'Use GET or POST.')
     appearanceReply(response, 200, { versions: await listVersions(workspaceDir, model) })
   } catch {
