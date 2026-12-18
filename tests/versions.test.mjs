@@ -34,6 +34,15 @@ test('saves the source before an edit and marks the matching version current', a
     assert.deepEqual(versions.map(version => [version.current, version.thumbnail]), [[true, false], [false, true]])
     assert.equal((await readdir(folder)).some(file => file.endsWith('.tmp')), false)
 
+    // History stays bounded even when nothing is rendered between requests.
+    for (let i = 0; i < 50; i++) await writeFile(path.join(folder, String(1500000000000000000n + BigInt(i)) + '.py'), 'old ' + i)
+    await writeFile(source, 'edited again')
+    await saveVersion(workspace, 'part')
+    assert.equal((await listVersions(workspace, 'part')).length, 50)
+    await writeFile(source, 'edited by hand')
+    await saveVersion(workspace, 'part')
+    versions.splice(0, 2, ...(await listVersions(workspace, 'part')).slice(0, 2))
+
     // Colours follow the version they were used with.
     const colors = path.join(workspace, 'models', 'part.appearance.json')
     await writeFile(colors, 'red')

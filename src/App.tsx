@@ -936,7 +936,7 @@ function App() {
             {selectedFace && <p>{selectedFace.name} · {selectedFace.surfaceType} · {selectedFace.area.toFixed(1)} mm²</p>}
             <p className="help">Tap an eye to hide or show a body. Hold a part in the viewer to isolate it. Exports include all bodies.</p>
           </>}
-          {sheet === 'versions' && currentManifest && <VersionsPanel key={currentManifest.modelId} model={currentManifest.modelId}
+          {sheet === 'versions' && currentManifest && <VersionsPanel key={currentManifest.modelId} model={currentManifest.modelId} revision={currentManifest.revision}
             working={runningModels.includes(currentManifest.modelId)} restored={() => {
               setSheet(current => current === 'versions' ? null : current)
               retryPreview(attempt => attempt + 1)
