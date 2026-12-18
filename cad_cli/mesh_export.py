@@ -32,15 +32,19 @@ def export_mesh(directory: Path, revision: str, quality: str, output: Path) -> N
         solids = list(assembly.solids())
         if len(solids) != metadata["solidCount"]:
             raise ValueError("Incomplete CAD assembly")
+        # A part marked as not printable, such as a purchased one, has no name here.
         names = [
-            feature["name"] if feature["solidCount"] == 1 else f"{feature['name']} {number + 1}"
+            None if not feature.get("printable", True)
+            else feature["name"] if feature["solidCount"] == 1 else f"{feature['name']} {number + 1}"
             for feature in metadata["features"]
             for number in range(feature["solidCount"])
         ]
         for solid, name in zip(solids, names, strict=True):
+            if name is None:
+                continue
             solid.label = name
             mesher.add_shape(solid, linear_deflection=linear, angular_deflection=angular)
-        if len(mesher.meshes) != len(solids):
+        if len(mesher.meshes) != len(names) - names.count(None):
             raise ValueError("Missing solid in print mesh")
     if not mesher.mesh_count:
         raise ValueError("Empty print mesh")

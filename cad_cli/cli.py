@@ -26,7 +26,6 @@ GENERATED_DIR = ROOT / "public" / "generated"
 PREVIEW_MODELS_DIR = GENERATED_DIR / "models"
 CATALOG_FILE = GENERATED_DIR / "catalog.json"
 VERSIONS_DIR = ROOT / "versions"
-DEFAULT_MODEL_ID = "tall-shoe-rack"
 
 
 @dataclass(frozen=True)
@@ -65,7 +64,7 @@ def _active_model_id(sources: list[ModelSource]) -> str:
         current = json.loads(CATALOG_FILE.read_text(encoding="utf-8")).get("activeModelId")
         if current in source_ids:
             return current
-    return DEFAULT_MODEL_ID if DEFAULT_MODEL_ID in source_ids else sources[0].id
+    return sources[0].id if sources else ""
 
 
 def _load_model_module(source: ModelSource) -> ModuleType:
@@ -96,6 +95,8 @@ def _validate_model(model: CADModel) -> None:
         raise ValueError("The model needs a non-empty name")
     if model.units != "mm":
         raise ValueError("This project currently exports models in millimetres")
+    if not 0 < model.preview_angular_tolerance <= 1:
+        raise ValueError("Preview angular tolerance must be in (0, 1] radians")
     if not model.features:
         raise ValueError("The model needs at least one CADFeature")
 
@@ -106,6 +107,10 @@ def _validate_model(model: CADModel) -> None:
         if not feature.id or feature.id in seen_ids:
             raise ValueError(f"Feature names must create unique ids: {feature.name!r}")
         seen_ids.add(feature.id)
+        if not 0 <= feature.opacity <= 1:
+            raise ValueError(f"Feature {feature.name!r} opacity must be between 0 and 1")
+        if feature.finish not in {"smooth", "pebbled", "cork"}:
+            raise ValueError(f"Feature {feature.name!r} finish must be smooth, pebbled, or cork")
         if not feature.shape.is_valid:
             raise ValueError(f"Open Cascade reports invalid geometry for {feature.name!r}")
         if feature.shape.volume <= 0:
@@ -125,7 +130,7 @@ def _assembly(model: CADModel) -> Compound:
     shapes = []
     for feature in model.features:
         feature.shape.label = feature.name
-        feature.shape.color = Color(feature.color)
+        feature.shape.color = Color(feature.color, feature.opacity)
         shapes.append(feature.shape)
     return Compound(children=shapes, label=model.name)
 
@@ -143,6 +148,8 @@ def _feature_faces(feature, model_id: str) -> list[tuple[object, dict]]:
             "name": f"Face {index}",
             "surfaceType": surface_type,
             "color": feature.color,
+            "opacity": feature.opacity,
+            "finish": feature.finish,
             "area": face.area,
             "bounds": _bounds(face),
             "edges": [
@@ -173,6 +180,9 @@ def _metadata(source: ModelSource, model: CADModel, assembly: Compound, revision
             "name": feature.name,
             "kind": feature.kind,
             "color": feature.color,
+            "opacity": feature.opacity,
+            "finish": feature.finish,
+            "printable": feature.printable,
             "volume": feature.shape.volume,
             "solidCount": len(feature.shape.solids()),
             "faceCount": len(serialized_faces),
@@ -285,14 +295,19 @@ def render_model(source: ModelSource, *, update_catalog: bool = True) -> dict:
         staged_parts.mkdir()
         export_step(assembly, staged / "model.step", unit=Unit.MM)
         export_brep(assembly, staged / "model.brep")
-        export_stl(assembly, staged / "model.stl", tolerance=0.04, angular_tolerance=0.12)
-        export_gltf(assembly, staged / "model.glb", unit=Unit.MM, binary=True, linear_deflection=0.04, angular_deflection=0.12)
-
+        # OCCT caches triangulations. Export the lightweight viewer meshes
+        # before requesting the finer triangulation for printable STLs.
+        angle = model.preview_angular_tolerance
+        export_gltf(assembly, staged / "model.glb", unit=Unit.MM, binary=True, linear_deflection=0.04, angular_deflection=angle)
         for feature_faces in face_records.values():
             for face, metadata in feature_faces:
-                export_stl(face, staged_faces / f"{metadata['id']}.stl", tolerance=0.04, angular_tolerance=0.12)
+                export_stl(face, staged_faces / f"{metadata['id']}.stl", tolerance=0.04, angular_tolerance=angle)
         for feature in model.features:
-            export_stl(feature.shape, staged_features / f"{feature.id}.stl", tolerance=0.04, angular_tolerance=0.12)
+            export_stl(feature.shape, staged_features / f"{feature.id}.stl", tolerance=0.04, angular_tolerance=angle)
+        export_stl(assembly, staged / "model.stl", tolerance=0.04, angular_tolerance=0.12)
+        for feature in model.features:
+            if not feature.printable:
+                continue
             print_shape = Rot(*(feature.print_rotation or (0, 0, 0))) * feature.shape
             minimum = print_shape.bounding_box().min
             print_shape = Pos(-minimum.X, -minimum.Y, -minimum.Z) * print_shape
@@ -306,8 +321,8 @@ def render_model(source: ModelSource, *, update_catalog: bool = True) -> dict:
 
         metadata = _metadata(source, model, assembly, revision, face_records)
         render_views(staged, metadata)
-        (staged / "manifest.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
         files = [*staged.glob("*.png"), *staged_features.iterdir(), *staged_faces.iterdir(), staged / "model.step", staged / "model.brep", staged / "model.stl", staged / "model.glb", staged / "parts.zip"]
+        (staged / "manifest.json").write_text(json.dumps(metadata, separators=(",", ":")) + "\n", encoding="utf-8")
         _commit_files(source.id, staged, files)
 
     snapshot(VERSIONS_DIR / source.id, source.path, revision, target_dir / "iso.png", content)
