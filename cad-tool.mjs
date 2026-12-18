@@ -1,11 +1,12 @@
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 // The Docker host forbids nested Linux namespaces. Keep the network-disabled
 // Landlock runner separate from the Codex client that talks to OpenAI.
 export const cadTool = {
   type: 'function', name: 'cad_python',
-  description: 'Run a short Python script in the CAD workspace. Read and edit model files using pathlib, inspect build123d solids, or run the CAD CLI with subprocess. After rendering, the workbench sends front, top and isometric PNGs directly to your conversation. Each call starts fresh. Print concise results.',
+  description: 'Run a short Python script in the CAD workspace. To inspect a public reference image, use only view_reference("https://...") as the entire code string. Read and edit model files using pathlib, inspect build123d solids, or run the CAD CLI with subprocess. After rendering, the workbench sends front, top and isometric PNGs directly to your conversation. Each call starts fresh. Print concise results.',
   inputSchema: { type: 'object', properties: { code: { type: 'string' } }, required: ['code'], additionalProperties: false },
 }
 
@@ -39,5 +40,20 @@ export function executeCad(workspace, code, signal) {
     })
     proc.stdin.on('error', () => {})
     proc.stdin.end(code)
+  })
+}
+
+// Keep the existing tool signature so saved threads can also view references.
+// This operation never evaluates the supplied string as Python.
+export function readReference(workspace, url, signal) {
+  const script = fileURLToPath(new URL('./public_reference.py', import.meta.url))
+  return new Promise((resolve, reject) => {
+    const proc = execFile(path.join(workspace, '.venv/bin/python'), ['-I', script],
+      { signal, timeout: 20000, maxBuffer: 5000000, env: {} }, (error, stdout) => {
+        if (error || !stdout.startsWith('data:image/jpeg;base64,')) reject(new Error('Reference unavailable'))
+        else resolve(stdout.trim())
+      })
+    proc.stdin.on('error', () => {})
+    proc.stdin.end(url)
   })
 }

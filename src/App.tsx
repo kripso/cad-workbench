@@ -16,6 +16,8 @@ import { ThreeViewport } from './ThreeViewport'
 import type { CameraView, GeometrySelection, ModelAppearance, PinnedDimension, PreviewFace, SelectionMode, ViewportContext } from './ThreeViewport'
 import { SidebarDivider } from './SidebarDivider'
 import { Account, CodexPanel } from './CodexPanel'
+import { forget, restore } from './outbox'
+import { ProjectList, type Library } from './ProjectList'
 import { useCodex } from './useCodex'
 import { exportFile } from './exportFile'
 import './App.css'
@@ -60,6 +62,7 @@ interface ModelCatalogEntry {
 }
 
 interface ModelCatalog {
+  library?: Library
   activeModelId: string
   models: ModelCatalogEntry[]
 }
@@ -83,9 +86,10 @@ const wideLayout = window.matchMedia('(min-width: 760px) and (min-aspect-ratio: 
 
 function App() {
   const [terminal, setTerminal] = useState(false)
+  const [library, setLibrary] = useState<Library>({ version: 0, projects: {} })
   const [catalog, setCatalog] = useState<ModelCatalog | null>(null)
   const [selectedModelId, setSelectedModelId] = useState<string | null>(() => {
-    try { return sessionStorage.getItem('form-cad-project') } catch { return null }
+    try { return sessionStorage.getItem('form-cad-project') || localStorage.getItem('form-cad-last-project') } catch { return null }
   })
   // Store each draft separately so simultaneous tabs cannot replace each other's lists.
   const [newProjects, setNewProjects] = useState<Record<string, string>>(() => {
@@ -105,6 +109,7 @@ function App() {
   useEffect(() => {
     try {
       if (selectedModelId) sessionStorage.setItem('form-cad-project', selectedModelId)
+      else sessionStorage.removeItem('form-cad-project')
     } catch { /* Keep working in memory if storage is unavailable. */ }
   }, [selectedModelId])
   useEffect(() => {
@@ -137,7 +142,8 @@ function App() {
     return () => wideLayout.removeEventListener('change', resize)
   }, [])
   const dialog = useRef<HTMLDialogElement>(null)
-  const projectTitle = selectedModelId ? newProjects[selectedModelId] : undefined
+  const customName = selectedModelId ? library.projects[selectedModelId]?.name : undefined
+  const projectTitle = customName ?? (selectedModelId ? newProjects[selectedModelId] : undefined)
   const creating = !!projectTitle
     && !catalog?.models.some(model => model.id === selectedModelId && model.rendered)
   const connection = useCodex(selectedModelId || 'workspace', sheet === 'library')
@@ -271,6 +277,10 @@ function App() {
     }
   }, [cameraMenuOpen, contextMenu, selectionMode])
 
+  const syncLibrary = useEffectEvent((next: ModelCatalog) => {
+    if (next.library) updateLibrary(next.library, next)
+  })
+
   useEffect(() => {
     let active = true
     let latestCatalog = ''
@@ -283,14 +293,15 @@ function App() {
         if (!response.ok) throw new Error('Catalog unavailable')
         const next = await response.json() as ModelCatalog
         if (active) setConnected(true)
-        const signature = `${next.activeModelId}:${next.models.map((model) => `${model.id}=${model.revision ?? 'source'}`).join(',')}`
+        const signature = `${next.library?.version}:${next.activeModelId}:${next.models.map((model) => `${model.id}=${model.revision ?? 'source'}`).join(',')}`
         if (!active || signature === latestCatalog) return
         latestCatalog = signature
         setCatalog(next)
+        syncLibrary(next)
         // A catalog update can add projects, but never changes the open one.
         setSelectedModelId(current => {
           if (current) return current
-          const rendered = next.models.filter(model => model.rendered)
+          const rendered = next.models.filter(model => model.rendered && !next.library?.projects[model.id]?.trash)
           return rendered.find(model => model.id === next.activeModelId)?.id ?? rendered[0]?.id ?? null
         })
       } catch {
@@ -377,10 +388,15 @@ function App() {
     const hiddenFaces = new Set(currentManifest?.faces.filter(face => hiddenBodies.has(face.featureId)).map(face => face.id))
     return allPins.filter(pin => !hiddenFaces.has(pin.faceId))
   }, [allPins, currentManifest, hiddenBodies])
-  const availableModels = catalog?.models.filter((model) => model.rendered) ?? []
+  function deleted(id: string) {
+    const entry = library.projects[id]
+    return !!(entry?.trash || entry?.removed)
+  }
+  const availableModels = catalog?.models.filter(model => model.rendered && !deleted(model.id)) ?? []
   const runningModels = connection.chat?.runningModels ?? []
-  const pendingProjects = [...new Set([...Object.keys(newProjects), ...runningModels])]
-    .filter(id => !availableModels.some(model => model.id === id))
+  const savedDrafts = new Map(connection.chat?.savedDrafts?.map(draft => [draft.id, draft]))
+  const pendingProjects = [...new Set([...savedDrafts.keys(), ...Object.keys(newProjects), ...Object.keys(library.projects), ...runningModels])]
+    .filter(id => !deleted(id) && !availableModels.some(model => model.id === id))
   const selectedFeature = currentManifest?.features.find((feature) => feature.id === selectedId) ?? null
   const selectedFace = currentManifest?.faces.find((face) => face.id === selectedFaceId) ?? null
   const selectedContext = contextMenu
@@ -436,17 +452,56 @@ function App() {
     saveDimensions(exists ? pinnedDimensions.filter((pin) => pin.faceId !== faceId || pin.edgeId !== edgeId) : [...pinnedDimensions, { faceId, edgeId, targetLength: '' }])
   }
 
-  const selectViewport = (featureId: string | null, faceId: string | null, additive = false) => {
+  function setSelection(items: GeometrySelection[]) {
     selectionVersion.current++
-    setSelectedId(featureId)
-    setSelectedFaceId(faceId)
-    setSelectedItems((current) => {
-      if (!featureId) return additive ? current : []
-      const next = { featureId, faceId }
-      if (!additive) return [next]
-      return current.some((item) => item.featureId === featureId && item.faceId === faceId) ? current : [...current, next]
-    })
+    setSelectedItems(items)
+    setSelectedId(items.at(-1)?.featureId ?? null)
+    setSelectedFaceId(items.at(-1)?.faceId ?? null)
     setContextMenu(null)
+  }
+
+  function selectViewport(featureId: string | null, faceId: string | null) {
+    setSelection(featureId ? [{ featureId, faceId }] : [])
+  }
+
+  function toggleViewportSelection(featureId: string | null, faceId: string | null) {
+    if (!featureId) return
+    const matches = (item: GeometrySelection) => item.featureId === featureId && item.faceId === faceId
+    setSelection(selectedItems.some(matches)
+      ? selectedItems.filter(item => !matches(item))
+      : [...selectedItems, { featureId, faceId }])
+  }
+
+  function updateLibrary(updated: Library, source = catalog) {
+    if (updated.version <= library.version) return
+    setLibrary(updated)
+    for (const [id, project] of Object.entries(updated.projects)) {
+      if (!project.removed || library.projects[id]?.removed) continue
+      try {
+        localStorage.removeItem(draftPrefix + id)
+        for (const key of Object.keys(localStorage)) {
+          if (key.startsWith(`cad-dimensions:${id}:`)) localStorage.removeItem(key)
+        }
+      } catch { /* Storage is optional. */ }
+      void restore(id).then(items => items.forEach(forget))
+    }
+    if (!selectedModelId) return
+    const entry = updated.projects[selectedModelId]
+    if (!entry?.trash && !entry?.removed) return
+    const next = source?.models.find(model => model.rendered && !updated.projects[model.id]?.trash && !updated.projects[model.id]?.removed)?.id ?? null
+    try {
+      if (localStorage.getItem('form-cad-last-project') === selectedModelId) {
+        if (next) localStorage.setItem('form-cad-last-project', next)
+        else localStorage.removeItem('form-cad-last-project')
+      }
+    } catch { /* Storage is optional. */ }
+    setManifest(null)
+    setSelectedModelId(next)
+    setPhoneChat(false)
+    setSkillsOpen(false)
+    setPinnedDimensions([])
+    selectViewport(null, null)
+    setSelectionMode('body')
   }
 
   function changeVisibility(hidden: Set<string>, fit = false) {
@@ -509,7 +564,7 @@ function App() {
           ? `Selected body/feature: ${feature.name}; feature id ${feature.id}.`
           : 'Selection: the whole model.']
     return [
-      `The current CAD model is "${currentManifest.name}".`,
+      `The current CAD model is ${JSON.stringify(customName || currentManifest.name)}.`,
       `Source file: ${currentManifest.sourcePath}. Model id: ${currentManifest.modelId}.`,
       ...selectionLines,
       ...pinnedDimensions.flatMap((pin) => {
@@ -537,6 +592,7 @@ function App() {
       selectViewport(null, null)
       setSelectionMode('body')
     }
+    try { localStorage.setItem('form-cad-last-project', id) } catch { /* Tab storage still works. */ }
     setSelectedModelId(id)
     setSheet(null)
   }
@@ -550,7 +606,7 @@ function App() {
   async function submit() {
     openConversation()
     const context = creating
-      ? `Create models/${selectedModelId}.py with a descriptive CADModel name. Validate and render ${selectedModelId}.`
+      ? `${customName ? `Project name: ${JSON.stringify(customName)}. ` : ''}Create models/${selectedModelId}.py with a descriptive CADModel name. Validate and render ${selectedModelId}.`
       : makeTaskBrief(selectedContext.featureId, selectedContext.faceId, selectedContext.selections)
     const version = selectionVersion.current
     const labels = selectedContext.selections.map(item => {
@@ -565,7 +621,7 @@ function App() {
     }
     const sent = await connection.act('send', { text: agentRequest, context, selection: labels, photos })
     if (sent && selectedModelId) {
-      if (creating && projectTitle?.startsWith('New model ') && agentRequest.trim()) {
+      if (creating && !customName && projectTitle?.startsWith('New model ') && agentRequest.trim()) {
         rememberDraft(selectedModelId, agentRequest.trim().split('\n')[0].slice(0, 60))
       }
       if (version === selectionVersion.current) {
@@ -577,7 +633,8 @@ function App() {
     }
   }
 
-  const modelName = creating ? projectTitle : currentManifest?.name || availableModels.find(model => model.id === selectedModelId)?.name
+  const modelName = customName || (creating ? projectTitle : currentManifest?.name || availableModels.find(model => model.id === selectedModelId)?.name)
+  const exportName = customName?.replace(/[^\p{L}\p{N} _.-]+/gu, '-').slice(0, 60).trim() || selectedModelId
   const selection = selectedItems.length > 1 ? `${selectedItems.length} selected`
     : selectedFace ? `${selectedFeature?.name} · ${selectedFace.name}` : selectedFeature?.name || ''
   const size = selectedFace?.bounds.size || selectedFeature?.bounds.size || currentManifest?.bounds.size
@@ -610,9 +667,8 @@ function App() {
             <div className="mode-switch" role="group" aria-label="Selection mode">
               <button type="button" className={selectionMode === 'body' ? 'active' : ''} aria-pressed={selectionMode === 'body'} onClick={() => {
                 setSelectionMode('body')
-                selectViewport(selectedId, null)
               }}><Box size={14} />Body</button>
-              <button type="button" disabled={currentManifest?.meshOnly} className={selectionMode === 'face' ? 'active' : ''} aria-pressed={selectionMode === 'face'} onClick={() => setSelectionMode('face')}><Circle size={13} />Face</button>
+              <button type="button" disabled={!currentManifest?.faces.length} className={selectionMode === 'face' ? 'active' : ''} aria-pressed={selectionMode === 'face'} onClick={() => setSelectionMode('face')}><Circle size={13} />Face</button>
               <button type="button" className={selectionMode === 'move' ? 'active move-toggle' : 'move-toggle'}
                 disabled={!currentManifest} aria-label="Move parts" title="Move parts in preview only" aria-pressed={selectionMode === 'move'}
                 onClick={() => setSelectionMode(selectionMode === 'move' ? 'body' : 'move')}><Move size={15}/><span>Move</span></button>
@@ -657,14 +713,18 @@ function App() {
                 fitRequest={fitRequest}
                 cameraView={cameraView}
                 showGrid={showGrid}
-                onSelect={selectViewport}
+                onSelect={toggleViewportSelection}
                 onContextMenu={openContextMenu}
                 appearance={appearance}
                 pinnedDimensions={pinnedDimensions}
                 onToggleDimension={toggleDimension}
               />
-            ) : <div className="preview-empty"><Box size={46} strokeWidth={1.3}/><strong>{creating ? 'Start with an idea' : 'Your workspace'}</strong>
-              <span>{creating ? 'Describe your part below. Its preview will appear here.' : 'Open Models to pick a design or import a file.'}</span></div>}
+            ) : <div className="preview-empty"><Box size={46} strokeWidth={1.3}/>
+              <strong>{!creating ? 'Your workspace' : connection.chat?.progress || (connection.chat?.messages.length ? 'Draft · No preview yet' : 'Start with an idea')}</strong>
+              <span>{!creating ? 'Open Models to pick a design or import a file.' : connection.chat?.messages.at(-1)?.role === 'assistant' && !connection.chat.progress
+                ? 'Codex replied. Check the conversation for next steps.' : 'The first render will appear here.'}</span>
+              {creating && !expanded && <button className="open-chat" onClick={openConversation}>Open chat</button>}
+            </div>}
 
             {currentManifest && selectionMode !== 'move' && (
               <div className="viewport-dimensions" aria-label="Model dimensions">
@@ -688,9 +748,14 @@ function App() {
               </div>
             )}
 
-            {hiddenBodies.size > 0 && <button className="restore-bodies" onClick={() => changeVisibility(new Set(), true)}>
-              <EyeOff size={15}/>{hiddenBodies.size} hidden <strong>Show all</strong>
-            </button>}
+            {(hiddenBodies.size > 0 || selectedItems.length > 0) && <div className="viewport-reset-actions">
+              {selectedItems.length > 0 && <button className="restore-bodies" onClick={() => selectViewport(null, null)}>
+                <X size={15}/><strong>Clear selection</strong>
+              </button>}
+              {hiddenBodies.size > 0 && <button className="restore-bodies" onClick={() => changeVisibility(new Set(), true)}>
+                <EyeOff size={15}/>{hiddenBodies.size} hidden <strong>Show all</strong>
+              </button>}
+            </div>}
             {connected === false && <span className="preview-offline" role="status">Preview offline</span>}
             {notice && !importing && <div className="toast" role="status"><Check size={14} />{notice}</div>}
             {contextMenu && (
@@ -747,20 +812,17 @@ function App() {
               <button className="secondary" disabled={importing} onClick={() => fileInput.current?.click()}><Upload size={19}/>Import</button>
             </div>
             <p className="help">Import STEP, STP or STL files up to 32 MB.</p>
-            <div className="rows">
-              {pendingProjects.map(id => <button key={id} onClick={() => {
-                if (!newProjects[id]) rememberDraft(id, id)
+            <ProjectList library={library} changed={updateLibrary} selected={selectedModelId} running={runningModels}
+              projects={[
+                ...pendingProjects.map(id => ({ id, draft: true, name: savedDrafts.get(id)?.title || newProjects[id] || id,
+                  kind: savedDrafts.get(id)?.replied ? 'Draft · Codex replied' : 'Draft' })),
+                ...availableModels.map(model => ({ id: model.id, name: model.name, kind: model.sourcePath.endsWith('.stl') ? 'STL mesh' : 'CAD model' })),
+              ]}
+              open={(id, draft) => {
+                if (draft && !newProjects[id]) rememberDraft(id, library.projects[id]?.name || savedDrafts.get(id)?.title || id)
                 selectModel(id)
-                setExpanded(true)
-              }}>
-                <MessageCircle size={20}/><span>{newProjects[id] || id}<small>{runningModels.includes(id) ? 'Codex is working' : 'Draft'}</small></span>
-                {id === selectedModelId && <Check size={18}/>}
-              </button>)}
-              {availableModels.map(model => <button key={model.id} onClick={() => selectModel(model.id)}>
-                <Box size={20}/><span>{model.name}<small>{runningModels.includes(model.id) ? 'Codex is working' : model.sourcePath.endsWith('.stl') ? 'STL mesh' : 'CAD model'}</small></span>
-                {model.id === selectedModelId && <Check size={18}/>}
-              </button>)}
-            </div>
+                if (draft) setExpanded(true)
+              }}/>
             <details className="advanced"><summary>Advanced</summary>
               <button onClick={() => { setSheet(null); setTerminal(true) }}>Open workspace terminal</button>
             </details>
@@ -791,9 +853,9 @@ function App() {
             <p className="help">Tap an eye to hide or show a body. Hold a part in the viewer to isolate it. Exports include all bodies.</p>
           </>}
           {sheet === 'share' && currentManifest && <div className="rows">
-            {!currentManifest.meshOnly && <a onClick={handleExport} href={`/generated/models/${selectedModelId}/model.step`} download={`${selectedModelId}.step`}><FileBox/><span>STEP<small>Editable CAD geometry</small></span></a>}
-            <a onClick={handleExport} href={`/generated/models/${selectedModelId}/model.stl`} download={`${selectedModelId}.stl`}><Box/><span>STL<small>Complete mesh</small></span></a>
-            {currentManifest.partsArchive && <a onClick={handleExport} href={currentManifest.partsArchive} download={`${selectedModelId}-parts.zip`}><Package/><span>Parts ZIP<small>Individual parts for printing</small></span></a>}
+            {!currentManifest.meshOnly && <a onClick={handleExport} href={`/generated/models/${selectedModelId}/model.step`} download={`${exportName}.step`}><FileBox/><span>STEP<small>Editable CAD geometry</small></span></a>}
+            <a onClick={handleExport} href={`/generated/models/${selectedModelId}/model.stl`} download={`${exportName}.stl`}><Box/><span>STL<small>Complete mesh</small></span></a>
+            {currentManifest.partsArchive && <a onClick={handleExport} href={currentManifest.partsArchive} download={`${exportName}-parts.zip`}><Package/><span>Parts ZIP<small>Individual parts for printing</small></span></a>}
           </div>}
         </div>
       </dialog>
