@@ -4,6 +4,8 @@ import * as THREE from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { CSS2DObject, CSS2DRenderer } from 'three/addons/renderers/CSS2DRenderer.js'
 import { STLLoader } from 'three/addons/loaders/STLLoader.js'
+import { toCreasedNormals } from 'three/addons/utils/BufferGeometryUtils.js'
+import { loadCompactBodies, loadPreviewMeshes, type PreviewQuality } from './previewMeshes'
 
 export type CameraView = 'iso' | 'top' | 'bottom' | 'front' | 'back' | 'left' | 'right'
 export type SelectionMode = 'body' | 'face' | 'move'
@@ -66,6 +68,8 @@ interface ThreeViewportProps {
   features: PreviewFeature[]
   faces: PreviewFace[]
   revision: string
+  compactModel?: string
+  previewQuality: PreviewQuality
   appearance: ModelAppearance
   selectedFeatureId: string | null
   selectedFaceId: string | null
@@ -82,7 +86,7 @@ interface ThreeViewportProps {
   onToggleDimension: (faceId: string, edgeId: string) => void
 }
 
-export function ThreeViewport({ onFinishMove, visible, onHideBody, hiddenBodies, features, faces, revision, selectedFeatureId, selectedFaceId, selectedItems, selectionMode, fitRequest, cameraView, showGrid, appearance, onSelect, onContextMenu, pinnedDimensions, onToggleDimension }: ThreeViewportProps) {
+export function ThreeViewport({ onFinishMove, visible, onHideBody, hiddenBodies, features, faces, revision, compactModel, previewQuality, selectedFeatureId, selectedFaceId, selectedItems, selectionMode, fitRequest, cameraView, showGrid, appearance, onSelect, onContextMenu, pinnedDimensions, onToggleDimension }: ThreeViewportProps) {
   const requestRenderRef = useRef<(() => void) | null>(null)
   const visibleRef = useRef(visible)
   // Only the viewport owns these translations. Model coordinates remain unchanged.
@@ -92,6 +96,10 @@ export function ThreeViewport({ onFinishMove, visible, onHideBody, hiddenBodies,
   const faceMode = selectionMode === 'face'
   const [facePreview, setFacePreview] = useState<{ revision: string; failed: boolean } | null>(null)
   const faceReady = facePreview?.revision === revision && !facePreview.failed
+  const [loadedQuality, setLoadedQuality] = useState<PreviewQuality | null>(null)
+  const previewReady = loadedQuality !== null
+  const [previewFailed, setPreviewFailed] = useState(false)
+  const [previewAttempt, retryPreview] = useState(0)
   const bodyButton = useRef<HTMLButtonElement>(null)
   const selectedBody = features.find(feature => feature.id === selectedFeatureId && !hiddenBodies.has(feature.id))
   const selectedBounds = useRef<THREE.Box3 | null>(null)
@@ -115,9 +123,10 @@ export function ThreeViewport({ onFinishMove, visible, onHideBody, hiddenBodies,
   const sceneRef = useRef<THREE.Scene | null>(null)
   const outlineRef = useRef<THREE.Box3Helper[]>([])
   const appearanceRef = useRef(appearance)
-  const useFaceMeshes = faceMode || selectedItems.some((item) => item.faceId)
-    || faces.some((face) => Boolean(appearance.faces[face.id]))
+  const useFaceMeshes = faces.length > 0 && (faceMode || selectedItems.some((item) => item.faceId)
+    || faces.some((face) => Boolean(appearance.faces[face.id])))
   useEffect(() => { appearanceRef.current = appearance }, [appearance])
+  const bodyQuality = useFaceMeshes ? 'full' : previewQuality
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null)
   const controlsRef = useRef<OrbitControls | null>(null)
   const gridRef = useRef<THREE.GridHelper | null>(null)
@@ -544,7 +553,7 @@ export function ThreeViewport({ onFinishMove, visible, onHideBody, hiddenBodies,
   }, [])
 
   useEffect(() => {
-    let cancelled = false
+    const download = new AbortController()
     const group = modelGroupRef.current
     if (!group) return
     const items: Array<{ featureId: string; faceId: string | null; name: string; surfaceType: string; color: string; mesh: string }> = !useFaceMeshes
@@ -572,32 +581,47 @@ export function ThreeViewport({ onFinishMove, visible, onHideBody, hiddenBodies,
 
     const loader = new STLLoader()
     const loadItems = async () => {
-      const meshes = await Promise.all(items.map(async (item) => {
-        const geometry = await loader.loadAsync(`${item.mesh}?revision=${encodeURIComponent(revision)}`)
-        geometry.computeVertexNormals()
-        const material = new THREE.MeshStandardMaterial({
-          color: (item.faceId ? appearanceRef.current.faces[item.faceId] : undefined) ?? appearanceRef.current.bodies[item.featureId] ?? item.color,
-          metalness: 0.28,
-          roughness: 0.4,
-          emissive: new THREE.Color('#000000'),
-          side: useFaceMeshes ? THREE.DoubleSide : THREE.FrontSide,
+      const compact = compactModel && !useFaceMeshes
+        ? await loadCompactBodies(compactModel, revision, items.length, bodyQuality, download.signal) : null
+      const buffers = compact ? null : await loadPreviewMeshes(items, revision, useFaceMeshes, download.signal)
+      if (download.signal.aborted) return
+      const meshes: THREE.Mesh[] = []
+      try {
+        items.forEach((item, index) => {
+          let geometry
+          if (compact) {
+            geometry = new THREE.BufferGeometry()
+            geometry.setAttribute('position', new THREE.BufferAttribute(compact[index].positions, 3))
+            geometry.setIndex(new THREE.BufferAttribute(compact[index].indices, 1))
+            const smoothed = toCreasedNormals(geometry, THREE.MathUtils.degToRad(25))
+            geometry.dispose()
+            geometry = smoothed
+          } else {
+            geometry = loader.parse(buffers![index])
+            geometry.computeVertexNormals()
+          }
+          const material = new THREE.MeshStandardMaterial({
+            color: (item.faceId ? appearanceRef.current.faces[item.faceId] : undefined) ?? appearanceRef.current.bodies[item.featureId] ?? item.color,
+            metalness: 0.28,
+            roughness: 0.4,
+            emissive: new THREE.Color('#000000'),
+            side: useFaceMeshes ? THREE.DoubleSide : THREE.FrontSide,
+          })
+          const mesh = new THREE.Mesh(geometry, material)
+          mesh.name = item.name
+          mesh.userData.featureId = item.featureId
+          mesh.userData.faceId = item.faceId
+          mesh.userData.sourceColor = item.color
+          mesh.userData.baseColor = material.color.clone()
+          const isSelected = selectedItemsRef.current.some((selection) => selection.featureId === item.featureId && (!selection.faceId || selection.faceId === item.faceId))
+          const isFaceSelected = Boolean(item.faceId) && selectedItemsRef.current.some((selection) => selection.faceId === item.faceId)
+          const hasOtherFaceSelection = selectedItemsRef.current.some((selection) => selection.faceId) && !isSelected
+          updateHighlight(mesh, isSelected, isFaceSelected, hasOtherFaceSelection)
+          meshes.push(mesh)
         })
-        const mesh = new THREE.Mesh(geometry, material)
-        mesh.name = item.name
-        mesh.userData.featureId = item.featureId
-        mesh.userData.faceId = item.faceId
-        mesh.userData.sourceColor = item.color
-        mesh.userData.baseColor = material.color.clone()
-        const isSelected = selectedItemsRef.current.some((selection) => selection.featureId === item.featureId && (!selection.faceId || selection.faceId === item.faceId))
-        const isFaceSelected = Boolean(item.faceId) && selectedItemsRef.current.some((selection) => selection.faceId === item.faceId)
-        const hasOtherFaceSelection = selectedItemsRef.current.some((selection) => selection.faceId) && !isSelected
-        updateHighlight(mesh, isSelected, isFaceSelected, hasOtherFaceSelection)
-        return mesh
-      }))
-
-      if (cancelled) {
+      } catch (error) {
         meshes.forEach(disposeMesh)
-        return
+        throw error
       }
       clearGroup(group)
       for (const mesh of meshes) {
@@ -607,6 +631,8 @@ export function ThreeViewport({ onFinishMove, visible, onHideBody, hiddenBodies,
         group.add(mesh)
       }
 
+      setLoadedQuality(bodyQuality)
+      setPreviewFailed(false)
       group.userData.faceRevision = useFaceMeshes ? revision : null
       setFacePreview(useFaceMeshes ? { revision, failed: false } : null)
       const fitKey = `${revision}:${features[0]?.mesh ?? ''}`
@@ -617,15 +643,15 @@ export function ThreeViewport({ onFinishMove, visible, onHideBody, hiddenBodies,
       requestRenderRef.current?.()
     }
     void loadItems().catch((error: unknown) => {
-      if (cancelled) return
+      if (download.signal.aborted) return
+      download.abort()
       if (useFaceMeshes) setFacePreview({ revision, failed: true })
+      else setPreviewFailed(true)
       console.error('Could not load the CAD preview', error)
     })
 
-    return () => {
-      cancelled = true
-    }
-  }, [features, faces, revision, useFaceMeshes])
+    return () => download.abort()
+  }, [features, faces, revision, compactModel, bodyQuality, useFaceMeshes, previewAttempt])
 
   // Keep the loaded meshes and the current orbit while changing visibility.
   useEffect(() => {
@@ -750,13 +776,19 @@ export function ThreeViewport({ onFinishMove, visible, onHideBody, hiddenBodies,
   }, [visible, moving, showGrid, hiddenBodies, selectedBody, selectedItems, pinnedDimensions, appearance, cameraView, fitRequest])
 
   return <>
-    <div className={moving ? 'viewport-canvas moving' : 'viewport-canvas'} ref={hostRef} aria-label="Interactive BREP CAD preview">
+    <div className={moving ? 'viewport-canvas moving' : 'viewport-canvas'} ref={hostRef} data-preview-ready={previewReady || undefined} data-quality={loadedQuality ?? undefined} aria-label="Interactive BREP CAD preview">
       {!moving && selectedBody && <button data-body={selectedBody.id} ref={bodyButton} type="button" className="body-eye"
         aria-label={`Hide ${selectedBody.name}`} title={`Hide ${selectedBody.name}`}
         onClick={() => onHideBody(selectedBody.id)}><EyeOff size={19}/></button>}
     </div>
-    {faceMode && !faceReady && <div className="face-preview-status" role="status">
-      {facePreview?.revision === revision && facePreview.failed ? 'Could not load faces. Switch modes to retry.' : 'Loading faces…'}
+    {(useFaceMeshes ? !faceReady : loadedQuality !== bodyQuality || previewFailed) && <div className="face-preview-status" role="status">
+      {useFaceMeshes ? (facePreview?.revision === revision && facePreview.failed ? 'Could not load faces.' : 'Loading faces…')
+        : previewFailed ? 'Could not load the 3D preview.' : 'Loading 3D preview…'}
+      {(useFaceMeshes ? facePreview?.revision === revision && facePreview.failed : previewFailed) && <button type="button" onClick={() => {
+        setPreviewFailed(false)
+        setFacePreview(null)
+        retryPreview(attempt => attempt + 1)
+      }}>Retry</button>}
     </div>}
     {(moving || movedRevision === revision) && <div className={moving ? 'move-bar' : 'move-bar compact'}>
       {moving && <span>Drag a part · View only</span>}
