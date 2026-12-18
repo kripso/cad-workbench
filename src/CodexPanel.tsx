@@ -54,6 +54,7 @@ type Props = {
   selection: string
   clear: () => void
   creating: boolean
+  pendingPins?: { retry?: () => void }
   ready: boolean
 }
 
@@ -73,7 +74,7 @@ function DesignMark() {
   </svg>
 }
 
-export function CodexPanel({ connection, modelName, skillsOpen, setSkillsOpen, close, signIn, photos, setPhotos, draft, setDraft, submit, selection, clear, creating, ready }: Props) {
+export function CodexPanel({ connection, modelName, skillsOpen, setSkillsOpen, close, signIn, photos, setPhotos, draft, setDraft, submit, selection, clear, creating, pendingPins, ready }: Props) {
   const { chat, pending, discard, waiting, error, offline, act, models, selectedModel, selectedFamily, chooseModel } = connection
   const [processing, setProcessing] = useState(false)
   const [photoError, setPhotoError] = useState('')
@@ -106,7 +107,7 @@ export function CodexPanel({ connection, modelName, skillsOpen, setSkillsOpen, c
   const visible = pending ? [...messages, { ...pending, role: 'user' as const, used: undefined }] : messages
   const sending = !!pending && waiting
   const signedOut = !offline && chat && !chat.account
-  const disabled = !!pending || offline || !chat || waiting || !!chat.progress || !ready || processing || (!draft.trim() && !photos.length)
+  const disabled = !!pendingPins || !!pending || offline || !chat || waiting || !!chat.progress || !ready || processing || (!draft.trim() && !photos.length)
   const subject = selection ? 'the selection' : 'this model'
   const suggestions = creating ? [
     { icon: Box, label: 'Start with a shape', prompt: 'Create a rounded box with these dimensions in mm: ' },
@@ -199,6 +200,9 @@ export function CodexPanel({ connection, modelName, skillsOpen, setSkillsOpen, c
           <button disabled={waiting} onClick={() => signedOut ? signIn() : void act('retry', { requestId: chat.retryId! })}>{signedOut ? 'Sign in' : 'Retry request'}</button>
         </div>}
       {!offline && (error || chat?.error) && <div role="alert" className="chat-error">{error || chat?.error}</div>}
+      {pendingPins && <div className="chat-status" role="status">
+        {pendingPins.retry ? <>Could not load pinned dimensions.<button onClick={pendingPins.retry}>Retry</button></> : 'Loading pinned dimensions…'}
+      </div>}
       {photoError && <button className="chat-error" role="alert" onClick={() => setPhotoError('')}>{photoError} ×</button>}
       <form className="composer" onSubmit={event => {
         event.preventDefault()
