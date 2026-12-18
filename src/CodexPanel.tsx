@@ -74,7 +74,7 @@ function DesignMark() {
 }
 
 export function CodexPanel({ connection, modelName, skillsOpen, setSkillsOpen, close, signIn, photos, setPhotos, draft, setDraft, submit, selection, clear, creating, ready }: Props) {
-  const { chat, waiting, error, offline, act, models, selectedModel, selectedFamily, chooseModel } = connection
+  const { chat, pending, discard, waiting, error, offline, act, models, selectedModel, selectedFamily, chooseModel } = connection
   const [processing, setProcessing] = useState(false)
   const [photoError, setPhotoError] = useState('')
   const [preview, setPreview] = useState('')
@@ -102,8 +102,11 @@ export function CodexPanel({ connection, modelName, skillsOpen, setSkillsOpen, c
   const log = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   const stick = useRef(true)
+  const messages = chat?.messages ?? []
+  const visible = pending ? [...messages, { ...pending, role: 'user' as const, used: undefined }] : messages
+  const sending = !!pending && waiting
   const signedOut = !offline && chat && !chat.account
-  const disabled = offline || !chat || waiting || !!chat.progress || !ready || processing || (!draft.trim() && !photos.length)
+  const disabled = !!pending || offline || !chat || waiting || !!chat.progress || !ready || processing || (!draft.trim() && !photos.length)
   const subject = selection ? 'the selection' : 'this model'
   const suggestions = creating ? [
     { icon: Box, label: 'Start with a shape', prompt: 'Create a rounded box with these dimensions in mm: ' },
@@ -123,7 +126,7 @@ export function CodexPanel({ connection, modelName, skillsOpen, setSkillsOpen, c
   }, [])
   useEffect(() => {
     if (stick.current && log.current) log.current.scrollTop = log.current.scrollHeight
-  }, [chat?.partial, chat?.messages.length, chat?.progress, skillsOpen])
+  }, [chat?.partial, visible.length, chat?.progress, skillsOpen])
   useEffect(() => {
     if (!input.current) return
     input.current.style.height = 'auto'
@@ -134,7 +137,7 @@ export function CodexPanel({ connection, modelName, skillsOpen, setSkillsOpen, c
     <header className="chat-head">
       <button className="icon-btn back" onClick={close} aria-label="Close Codex chat"><ChevronLeft/></button>
       <div className="chat-title"><strong>Codex</strong><small>{modelName}</small></div>
-      {!skillsOpen && !!chat?.messages.length && !chat.progress && <button className="icon-btn" disabled={waiting || offline}
+      {!skillsOpen && !pending && !!chat?.messages.length && !chat.progress && <button className="icon-btn" disabled={waiting || offline}
         aria-label="New conversation" title="New conversation" onClick={() => {
           if (window.confirm('Clear this conversation and start a new one? The model will stay unchanged.')) void act('clear')
         }}><SquarePen size={19}/></button>}
@@ -151,7 +154,7 @@ export function CodexPanel({ connection, modelName, skillsOpen, setSkillsOpen, c
       const area = event.currentTarget
       stick.current = area.scrollHeight - area.scrollTop - area.clientHeight < 60
     }}>
-      {!chat?.messages.length && !chat?.progress && <div className="chat-welcome">
+      {!visible.length && !chat?.progress && <div className="chat-welcome">
         <DesignMark/>
         <h3>{creating ? 'Start a new design' : selection ? 'Edit your selection' : 'What would you like to change?'}</h3>
         <p>{creating ? 'Describe the shape, size and fit you need.' : selection
@@ -164,12 +167,12 @@ export function CodexPanel({ connection, modelName, skillsOpen, setSkillsOpen, c
           }}><Icon size={18}/>{label}<ArrowUpRight size={16}/></button>)}
         </div>}
       </div>}
-      {chat?.messages.map((message, index) => <div key={index} className={message.role}>
+      {visible.map((message, index) => <div key={index} className={message.role}>
         {!!message.selection?.length && <div className="sent-selection">{message.selection.map((label, i) =>
           <span key={i}><Box size={14}/>{label}</span>)}</div>}
         {!!message.photos?.length && <div className="chat-photos">{message.photos.map((name, i) => {
-          const url = '/api/chat-photos/' + name
-          return <button key={name} onClick={() => viewPhoto(url)}><img alt={`Attached photo ${i + 1}`} src={url}/></button>
+          const url = pending && message.requestId === pending.requestId ? name : '/api/chat-photos/' + name
+          return <button key={i} onClick={() => viewPhoto(url)}><img alt={`Attached photo ${i + 1}`} src={url}/></button>
         })}</div>}
         {message.text}
         {!!message.used?.length && <details className="used-skills"><summary>{message.used.length === 1 ? '1 skill used' : `${message.used.length} skills used`}</summary>
@@ -184,10 +187,17 @@ export function CodexPanel({ connection, modelName, skillsOpen, setSkillsOpen, c
       {preview && <img src={preview} alt="Full attachment"/>}
     </dialog>
     <div hidden={skillsOpen} className="chat-footer">
-      {offline ? <div className="chat-status offline" role="status"><WifiOff size={16}/>Reconnecting…<button onClick={() => void act('status')}>Retry</button></div>
+      {sending ? <div className="chat-status" role="status"><LoaderCircle size={16} className="spin"/>Sending…</div>
+        : offline ? <div className="chat-status offline" role="status"><WifiOff size={16}/>Reconnecting…<button onClick={() => void act('status')}>Retry</button></div>
         : !chat ? <div className="chat-status" role="status"><LoaderCircle size={16} className="spin"/>Connecting…</div>
-        : chat.progress ? <div className="chat-status" role="status"><LoaderCircle size={16} className="spin"/>{chat.progress}</div>
-        : null}
+        : chat.progress ? <div className="chat-status" role="status"><LoaderCircle size={16} className="spin"/>Saved · {chat.progress}</div>
+        : pending ? <div className="chat-status offline" role="status">Delivery unconfirmed
+          <button onClick={discard}>Discard</button>
+          <button onClick={() => signedOut ? signIn() : void act('send', pending)}>{signedOut ? 'Sign in' : 'Send again'}</button>
+        </div>
+        : chat.retryId && <div className="chat-status" role="status">Request saved
+          <button disabled={waiting} onClick={() => signedOut ? signIn() : void act('retry', { requestId: chat.retryId! })}>{signedOut ? 'Sign in' : 'Retry request'}</button>
+        </div>}
       {!offline && (error || chat?.error) && <div role="alert" className="chat-error">{error || chat?.error}</div>}
       {photoError && <button className="chat-error" role="alert" onClick={() => setPhotoError('')}>{photoError} ×</button>}
       <form className="composer" onSubmit={event => {
@@ -198,8 +208,8 @@ export function CodexPanel({ connection, modelName, skillsOpen, setSkillsOpen, c
         if (signedOut) signIn()
         else submit()
       }}>
-        {selection && <button type="button" className="selection-chip" onClick={clear} aria-label={`Clear selection, ${selection}`}><Box size={15}/><span>{selection}</span><X size={14}/></button>}
-        {!!photos.length && <div className="chat-photos">{photos.map((url, i) => <div key={i}>
+        {!sending && selection && <button type="button" className="selection-chip" onClick={clear} aria-label={`Clear selection, ${selection}`}><Box size={15}/><span>{selection}</span><X size={14}/></button>}
+        {!sending && !!photos.length && <div className="chat-photos">{photos.map((url, i) => <div key={i}>
           <button type="button" onClick={() => viewPhoto(url)}><img src={url} alt={`Photo ${i + 1}`}/></button>
           <button type="button" aria-label={`Remove photo ${i + 1}`} disabled={waiting || processing}
             onClick={() => { setPhotos(photos.filter((_, n) => n !== i)); setPhotoError('') }}><X size={15}/></button>
@@ -207,7 +217,7 @@ export function CodexPanel({ connection, modelName, skillsOpen, setSkillsOpen, c
         <textarea rows={1} onPaste={event => {
           const files = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/'))
           if (files.length) { event.preventDefault(); void attach(files) }
-        }} ref={input} disabled={!ready} value={draft} maxLength={8000} aria-label="Message Codex"
+        }} ref={input} disabled={!ready || sending} value={sending ? '' : draft} maxLength={8000} aria-label="Message Codex"
           placeholder={!ready ? 'Choose a model to start…' : creating ? 'Describe your new model…' : selection ? 'Ask about this selection…' : 'Ask Codex…'}
           onChange={event => setDraft(event.target.value)} onKeyDown={event => {
             if (event.key === 'Enter' && !event.nativeEvent.isComposing && !event.shiftKey && matchMedia('(pointer: fine)').matches) {

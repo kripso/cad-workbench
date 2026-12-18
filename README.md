@@ -30,7 +30,19 @@ The model catalog and Codex client share one daily check. It runs on the
 first idle status request after 24 hours. Live CAD previews stay independent.
 The title at the top switches CAD designs.
 
-Open the folder to create a model, import a file or switch models. Tap a body
+Open **Models** to create, import or switch projects. Tap **•••** beside a
+model or draft to rename or delete it on all devices. A new name stays in
+the library and on downloads across renders. Source filenames and model
+IDs stay the same so references and conversations keep working.
+
+**Delete** moves the project to **Trash**. Stop any running turn on that
+project first. Files stay on the server until you choose **Trash → ••• →
+Delete forever**. You can also choose **Restore** there. Permanent deletion
+removes the project's CAD source, imports, appearance, generated files,
+workbench chat and attached photos. Separate Codex thread history and
+previously downloaded files are unaffected.
+
+Tap a body
 or face to include it in your message. Clear the selection to ask about the
 whole model. On wide screens, Codex opens beside the model. Drag the divider to
 resize it. Your device remembers the split. Use the arrow keys to adjust
@@ -38,8 +50,18 @@ the focused divider and Enter or a double-click to reset it. Hide the
 sidebar with the top-right button or tap **Codex** to reopen it. On a
 narrow screen, use the back arrow to return to the viewer. Suggested
 prompts fill the composer for review before you send.
-Each model has its own conversation. Stop interrupts a running turn but does
-not undo edits already made. A new conversation preserves model geometry.
+Each model has its own conversation. **Sending…** means the phone is still
+waiting for confirmation. Once **Saved** appears, the server has the prompt,
+selection, preferences and photos. You can close the app or switch designs
+while it works. Stop interrupts a turn and leaves existing edits in place.
+A new conversation preserves model geometry.
+
+While sending, the app keeps a temporary copy on the device when storage is
+available. If the connection drops, it checks the request ID against the
+server when you reopen the project. **Send again** reuses the same ID.
+After a server restart, queued requests start automatically for the same
+account. If work might already have begun, check the model before choosing
+**Retry request**. This resubmits the saved input and can repeat earlier edits.
 
 Tap the floating eye beside a selected part to hide it. In **Parts and
 dimensions**, the eye beside each body toggles its visibility. Hold or right-click a body or face to hide the body or isolate it.
@@ -125,6 +147,18 @@ latest views if Codex hasn't seen that revision yet. Images use model
 context. They help check appearance and alignment, while exact dimensions,
 interference and internal geometry still require CAD checks.
 
+### Reopening a draft and looking up references
+
+Once the server accepts a message, the turn runs there even when the app
+closes. Open **Models** to find saved drafts and read replies that arrived
+before the first render. The last project is remembered on the device.
+Closing the app does not send another message or resume a finished turn.
+
+Codex can search the live web and use public product links for specifications
+and drawings. It can also view a public HTTPS product preview or direct
+photo. Sites that require a login or block automated requests may still
+need an uploaded image. CAD scripts stay offline.
+
 ## Local UI development
 
 ```sh
@@ -134,4 +168,4 @@ npm ci
 npm run dev -- --host 0.0.0.0 --port 5175
 ```
 
-The local Vite preview does not include the Codex, import or terminal services. Use the Docker deployment for the complete workbench.
+The local Vite preview does not include the Codex, import, project management or terminal services. Use the Docker deployment for the complete workbench.

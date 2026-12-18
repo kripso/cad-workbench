@@ -382,7 +382,8 @@ svg { flex-shrink: 0; stroke-width: 1.8; }
 .part-select:disabled + .part-visibility svg { color: #a4b4b6; }
 .restore-parts, .restore-bodies { display: flex; align-items: center; gap: 8px; min-height: 44px; color: var(--mint); font-weight: 550; }
 .restore-parts { margin: 6px auto 0; }
-.restore-bodies { position: absolute; z-index: 3; top: 10px; left: 50%; transform: translateX(-50%); border: var(--border); border-radius: 22px; background: #1b2729f5; color: var(--light); white-space: nowrap; padding: 0 15px; font-size: 13px; }
+.viewport-reset-actions { position: absolute; z-index: 3; top: 10px; left: 50%; transform: translateX(-50%); display: flex; justify-content: center; gap: 6px; width: max-content; max-width: 100%; flex-wrap: wrap; }
+.restore-bodies { border: var(--border); border-radius: 22px; background: #1b2729f5; color: var(--light); white-space: nowrap; padding: 0 15px; font-size: 13px; }
 .restore-bodies strong { color: var(--mint); font-weight: 600; }
 @media (pointer: coarse) and (min-width: 1500px) {
   .restore-bodies { zoom: 1.75; }
@@ -461,3 +462,21 @@ svg { flex-shrink: 0; stroke-width: 1.8; }
 @media (pointer: coarse) and (min-width: 1500px) {
   .move-bar { zoom: 1.75; }
 }
+
+.project-row, .project-label, .project-buttons { display: flex; align-items: center; }
+.rows .project-label { flex: 1; min-width: 0; gap: 12px; padding: 14px 0 14px 15px; }
+.project-label svg { flex: none; }
+.rows .project-more { width: 52px; align-self: stretch; justify-content: center; padding: 0; }
+.project-more[aria-expanded=true] svg { background: #39494b; border-radius: 50%; }
+.project-edit { padding: 0 12px 12px; }
+.project-edit p { margin: 0; padding: 6px 3px 12px; color: var(--light); font-size: 14px; line-height: 1.45; }
+.project-edit input { width: 100%; color: var(--text); background: #141b1c; border: 1px solid var(--mint); border-radius: 12px; padding: 12px; font: inherit; font-size: var(--typing-size, 17px); margin-bottom: 10px; }
+.project-buttons { gap: 8px; }
+.rows .project-buttons button { flex: 1; min-height: 44px; padding: 8px; justify-content: center; text-align: center; font-size: 14px; font-weight: 550; gap: 6px; background: #334245; border-radius: 12px; }
+.rows .project-buttons .destructive { background: #442e31; }
+.rows .destructive, .rows .destructive svg, .project-edit [role=alert] { color: #ffaba5; }
+.rows .project-buttons .save-name { background: var(--mint); color: #0a2b20; }
+.project-trash { margin-top: 12px; }
+.project-trash summary { padding: 12px 4px; cursor: pointer; color: var(--light); font-size: 15px; }
+.project-trash .rows { margin-top: 0; }
+.face-preview-status { position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%); pointer-events: none; padding: 8px 12px; border-radius: 14px; background: #1b2729f5; color: var(--light); font-size: 13px; white-space: nowrap; }
