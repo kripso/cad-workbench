@@ -1,4 +1,4 @@
-import { projectLibrary } from './projects.mjs'
+import { parseProjectName, projectLibrary } from './projects.mjs'
 import { readViews, viewInput } from './cad-views.mjs'
 import { photoName, storePhotos, removePhotos } from './chat-photos.mjs'
 import { eligibleSkills, parseProposal, readSkills, skillGuide, skillNotice, skillReply, skillStore } from './workbench-skills.mjs'
@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { homedir } from 'node:os'
-import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { access, mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
 const instructions = `You are the CAD designer in a private mobile workbench. Respond briefly in plain language.
@@ -98,8 +98,8 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
       const keepFirst = chat.job && chat.messages[0].requestId === chat.job.id
       expired.push(...chat.messages.splice(keepFirst ? 1 : 0, 1))
     }
-    const { threadId, messages, seenRevision, job, restored, skillsSeen, proposals } = chat
-    const body = JSON.stringify({ threadId, messages, seenRevision, job, restored, skillsSeen, proposals })
+    const { threadId, title, messages, seenRevision, job, restored, skillsSeen, proposals } = chat
+    const body = JSON.stringify({ threadId, title, messages, seenRevision, job, restored, skillsSeen, proposals })
     const commit = writes.then(async () => {
       await mkdir(directory, { recursive: true, mode: 0o700 })
       await writeFile(file + '.tmp', body, { mode: 0o600 })
@@ -139,10 +139,11 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
       const id = file.slice(0, -5)
       if (entries[id]?.trash || entries[id]?.removed) continue
       try {
-        const { messages, job } = await load(id)
+        const { messages, job, title: named } = await load(id)
         const first = messages.find(message => message.role === 'user')
         if (!first) continue
-        const title = first.text.replace(/https?:\/\/[^\s]+/gi, link => {
+        // Drafts from before Codex named them fall back to their first request.
+        const title = named || first.text.replace(/https?:\/\/[^\s]+/gi, link => {
           try {
             const url = new URL(link)
             return url.pathname.split('/').filter(Boolean).at(-1)?.replace(/[-_]+/g, ' ') || url.hostname
@@ -201,6 +202,16 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
       chat.proposals = [...chat.proposals ?? [], { id: randomUUID(), text, model: all ? null : chat.model, ...(replaces && { replaces }) }]
       save(chat)
       reply(true, 'Suggestion shown to the user. It is not saved unless they choose Save.')
+      return
+    }
+    if (typeof code === 'string' && /^\s*name_project\(/.test(code)) {
+      let name
+      try { name = parseProjectName(code) }
+      catch (error) { reply(false, error.message); return }
+      if (chat.title) { reply(false, 'This project already has a name.'); return }
+      chat.title = name
+      save(chat)
+      reply(true, 'Project named. Continue with the request.')
       return
     }
     const reference = typeof code === 'string' && /^\s*view_reference\((["'])(https:\/\/[^"'\s]+)\1\)\s*$/.exec(code)
@@ -399,9 +410,15 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
         chat.loaded = true
       }
       const rollback = chat.restored ? '\nThe user rolled this model back to an earlier version. Read the source again before editing.' : ''
+      // A new draft is named by Codex from its first request, not by the request text.
+      // Imports and rendered models already have a source and a name.
+      const naming = !chat.title && /^design-[a-z0-9]+$/.test(chat.model) && chat.messages.filter(item => item.role === 'user').length === 1
+        && !(await library.read()).projects[chat.model]?.name
+        && await access(path.join(workspace, 'models', chat.model + '.py')).then(() => false, () => true)
+        ? 'This is a new project. First call cad_python with exactly name_project("Name") as the entire code string, using a short descriptive name of 2-5 words for what the user wants. Use the same name as the CADModel name.\n' : ''
       const seen = chat.skillsSeen
       const notice = skillNotice(chat.skills ?? [], seen, !chat.previousThread)
-      const input = [{ type: 'text', text: 'Model ID: ' + chat.model + '\n' + context + rollback + '\n' + notice.text + '\nUser request: ' + (text || 'Inspect the attached reference photos and ask what I want to do before editing.') }]
+      const input = [{ type: 'text', text: 'Model ID: ' + chat.model + '\n' + context + rollback + '\n' + notice.text + naming + '\nUser request: ' + (text || 'Inspect the attached reference photos and ask what I want to do before editing.') }]
       const snapshot = await readViews(workspace, chat.model, chat.seenRevision)
       if (snapshot) input.push(...viewInput(snapshot))
       for (const url of photos) input.push({ type: 'image', url })
@@ -555,7 +572,7 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
             await rpc('turn/interrupt', { threadId: chat.threadId, turnId: chat.turnId })
           }
         } else if (action === 'clear' && !active.has(chat)) {
-          await save({ model, messages: [] })
+          await save({ model, title: chat.title, messages: [] })
           chat.job = null
           chat.threadId = null
           chat.restored = undefined
@@ -569,7 +586,7 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
         }
       } finally { changing.delete(key) }
     }
-    return { model, account, authError, skills: await preferences?.read() ?? null, proposals: chat.proposals ?? [], codexModels: await availableModels(), login: login && { code: login.userCode, url: login.verificationUrl },
+    return { model, title: chat.title, account, authError, skills: await preferences?.read() ?? null, proposals: chat.proposals ?? [], codexModels: await availableModels(), login: login && { code: login.userCode, url: login.verificationUrl },
       savedDrafts: includeDrafts && account ? await savedDrafts() : undefined,
       runningModels: Array.from(active, job => job.model), progress: active.has(chat) ? chat.progress : null,
       retryId: !active.has(chat) ? chat.job?.id : undefined,

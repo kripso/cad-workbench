@@ -6,11 +6,12 @@ import os from 'node:os'
 import path from 'node:path'
 import { createCodex, latestModels } from '../codex.mjs'
 import { parseProposal, skillNotice, skillRef } from '../workbench-skills.mjs'
+import { parseProjectName } from '../projects.mjs'
 
 // A local protocol peer. It never uses an account, credentials or network.
 const peer = `#!/usr/bin/env node
 import { createInterface } from 'node:readline'
-let catalogReads = 0, threads = 0, viewCount = 0, skillThread, skillRef
+let catalogReads = 0, threads = 0, viewCount = 0, skillThread, skillRef, nameThread, named
 const send = data => console.log(JSON.stringify(data))
 for await (const line of createInterface({input:process.stdin})) {
   const {id,method,params} = JSON.parse(line)
@@ -30,6 +31,18 @@ for await (const line of createInterface({input:process.stdin})) {
       if (!text.includes('] all designs: Prefer flat bases') || text.includes('Only for rack') || text.includes('Paused')) finish('Wrong skills')
       else tool(902, 'propose_skill({"text": "Use 3 mm walls", "scope": "design"})')
     } else finish(success ? 'Done\\n[[skills:' + skillRef + ']]' : 'Proposal failed')
+    continue
+  }
+  if (id === 903 || id === 904) {
+    const { success } = JSON.parse(line).result
+    const tool = (id, code) => send({method:'item/tool/call',id,params:{threadId:nameThread,turnId:'xyz',tool:'cad_python',arguments:{code}}})
+    if (id === 903) {
+      named = success
+      tool(904, 'name_project("Another Name")')
+    } else {
+      signal('item/completed',{threadId:nameThread,item:{type:'agentMessage',text:'Named ' + named + ' ' + success}})
+      signal('turn/completed',{threadId:nameThread,turn:{status:'completed',id:'xyz'}})
+    }
     continue
   }
   if (id === 900) {
@@ -88,6 +101,17 @@ for await (const line of createInterface({input:process.stdin})) {
         reply({turn:{id:'xyz'}})
         skillThread = params.threadId
         send({method:'item/tool/call',id:901,params:{threadId:params.threadId,turnId:'xyz',tool:'cad_python',arguments:{code:'read_skills()'}}})
+        break
+      }
+      if (params.input[0].text.endsWith('name it')) {
+        reply({turn:{id:'xyz'}})
+        if (!params.input[0].text.includes('name_project("Name")')) {
+          signal('item/completed',{threadId:params.threadId,item:{type:'agentMessage',text:'Not asked'}})
+          signal('turn/completed',{threadId:params.threadId,turn:{status:'completed',id:'xyz'}})
+          break
+        }
+        nameThread = params.threadId
+        send({method:'item/tool/call',id:903,params:{threadId:params.threadId,turnId:'xyz',tool:'cad_python',arguments:{code:'name_project("  Shelf Rail Bracket ")'}}})
         break
       }
       if (params.input[0].text.endsWith('after rollback')) {
@@ -346,6 +370,51 @@ test('the library recovers a saved draft and reply without resuming or starting 
   assert.equal(reopened.progress, null)
   await server.action({ model, action: 'clear' })
   assert.deepEqual((await library()).savedDrafts, [])
+})
+
+test('Codex names a new draft from its first request, once', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'form-cad-'))
+  const binary = path.join(home, 'peer.mjs')
+  await writeFile(binary, peer, { mode: 0o700 })
+  let server = createCodex(home, home, binary)
+  t.after(async () => {
+    await server.close()
+    await rm(home, { recursive: true, force: true })
+  })
+  const model = 'design-rail'
+  const send = () => server.action({ model, action: 'send', text: 'A bracket for my 25 mm shelf rail, name it', context: 'new design' })
+  await send()
+  const named = await waitForChat(server, model, chat => !chat.progress)
+  assert.deepEqual(named.messages.map(item => item.text).at(-1), 'Named true false')
+  assert.equal(named.title, 'Shelf Rail Bracket')
+  await send()
+  assert.equal((await waitForChat(server, model, chat => !chat.progress)).messages.at(-1).text, 'Not asked')
+  await server.action({ model, action: 'clear' })
+  await server.close()
+  server = createCodex(home, home, binary)
+  assert.equal((await server.action({ model, action: 'status' })).title, 'Shelf Rail Bracket')
+  await send()
+  assert.equal((await waitForChat(server, model, chat => !chat.progress)).messages.at(-1).text, 'Not asked')
+  assert.deepEqual((await server.action({ model: 'workspace', action: 'status', includeDrafts: true })).savedDrafts,
+    [{ id: model, title: 'Shelf Rail Bracket', replied: true }])
+  // Only new drafts are named. Imports and renamed drafts keep their names.
+  await server.action({ model: 'drawer', action: 'send', text: 'name it', context: 'body' })
+  assert.equal((await waitForChat(server, 'drawer', chat => !chat.progress)).messages.at(-1).text, 'Not asked')
+  await mkdir(path.join(home, 'models'))
+  await writeFile(path.join(home, 'models', 'design-abc123.py'), '')
+  await server.action({ model: 'design-abc123', action: 'send', text: 'name it', context: 'imported design.step' })
+  assert.equal((await waitForChat(server, 'design-abc123', chat => !chat.progress)).messages.at(-1).text, 'Not asked')
+  await server.manageProject({ id: 'design-mine', action: 'rename', name: 'Mine' })
+  await server.action({ model: 'design-mine', action: 'send', text: 'name it', context: 'new design' })
+  assert.equal((await waitForChat(server, 'design-mine', chat => !chat.progress)).messages.at(-1).text, 'Not asked')
+})
+
+test('a project name is one short line', () => {
+  assert.equal(parseProjectName('name_project( "Rail \\"Clip\\" Mount" )'), 'Rail "Clip" Mount')
+  for (const code of ['name_project("")', 'name_project("   ")', 'name_project("' + 'x'.repeat(61) + '")',
+    'name_project("Two\\nLines")', "name_project('Single')", 'name_project("Bad \\x")', 'name_project("A") + 1']) {
+    assert.throws(() => parseProjectName(code), /name_project/, code)
+  }
 })
 
 async function waitForChat(server, model, condition) {

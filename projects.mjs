@@ -3,6 +3,15 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { removePhotos } from './chat-photos.mjs'
 
+// Codex names a new draft with name_project("...") as its whole cad_python call.
+export function parseProjectName(code) {
+  const call = /^\s*name_project\(\s*("(?:[^"\\\r\n]|\\.)*")\s*\)\s*$/.exec(code)
+  let name = ''
+  try { name = call ? JSON.parse(call[1]).trim() : '' } catch { /* Reported below. */ }
+  if (!name || name.length > 60 || /[\p{Cc}]/u.test(name)) throw new Error('Use name_project("Name") with a name of up to 60 characters on one line.')
+  return name
+}
+
 // A project's ID is also its source path, import key and conversation key.
 // Keep user-facing titles and Trash independent of regenerated CAD metadata.
 export function projectLibrary(workspace, directory) {
