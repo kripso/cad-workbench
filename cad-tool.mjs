@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 // Landlock runner separate from the Codex client that talks to OpenAI.
 export const cadTool = {
   type: 'function', name: 'cad_python',
-  description: 'Run a short Python script in the CAD workspace. To inspect a public reference image, use only view_reference("https://...") as the entire code string. Read and edit model files using pathlib, inspect build123d solids, or run the CAD CLI with subprocess. After rendering, the workbench sends front, top and isometric PNGs directly to your conversation. Each call starts fresh. Print concise results.',
+  description: 'Run a short Python script in the CAD workspace. To inspect a public reference image, use only view_reference("https://...") as the entire code string. Read and edit model files using pathlib, inspect build123d solids, or run the CAD CLI with subprocess. After rendering, the workbench sends front, top and isometric PNGs directly to your conversation. Each call starts fresh. Print concise results. Also runs read_skills() and propose_skill({...}) for the user\'s saved design skills, as your instructions describe.',
   inputSchema: { type: 'object', properties: { code: { type: 'string' } }, required: ['code'], additionalProperties: false },
 }
 

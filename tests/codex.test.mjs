@@ -120,6 +120,12 @@ for await (const line of createInterface({input:process.stdin})) {
         signal('turn/completed',{threadId:params.threadId,turn:{status:'completed',id:'xyz'}})
         break
       }
+      if (params.input[0].text.endsWith('guide check')) {
+        reply({turn:{id:'xyz'}})
+        signal('item/completed',{threadId:params.threadId,item:{type:'agentMessage',text:'Guide ' + params.input[0].text.includes('propose_skill(')}})
+        signal('turn/completed',{threadId:params.threadId,turn:{status:'completed',id:'xyz'}})
+        break
+      }
       if (params.input[0].text.endsWith('change model')) {
         reply({turn:{id:'xyz'}})
         signal('item/completed',{threadId:params.threadId,item:{type:'agentMessage',text:params.model}})
@@ -415,6 +421,27 @@ test('a project name is one short line', () => {
     'name_project("Two\\nLines")', "name_project('Single')", 'name_project("Bad \\x")', 'name_project("A") + 1']) {
     assert.throws(() => parseProjectName(code), /name_project/, code)
   }
+})
+
+test('threads started before the skill guide receive it once, new threads only in their instructions', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'form-guide-'))
+  const binary = path.join(home, 'peer.mjs')
+  await writeFile(binary, peer, { mode: 0o700 })
+  await mkdir(path.join(home, '.form-cad'), { recursive: true })
+  await writeFile(path.join(home, '.form-cad', 'legacy.json'), JSON.stringify({ threadId: 'thread-old', messages: [] }))
+  const server = createCodex(home, home, binary)
+  t.after(async () => {
+    await server.close()
+    await rm(home, { recursive: true, force: true })
+  })
+  async function reply(model) {
+    const count = (await server.action({ model, action: 'status' })).messages.length
+    await server.action({ model, action: 'send', text: 'guide check', context: 'body' })
+    return (await waitForChat(server, model, chat => chat.messages.length === count + 2 && !chat.progress)).messages.at(-1).text
+  }
+  assert.equal(await reply('legacy'), 'Guide true')
+  assert.equal(await reply('legacy'), 'Guide false')
+  assert.equal(await reply('fresh'), 'Guide false')
 })
 
 async function waitForChat(server, model, condition) {

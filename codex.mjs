@@ -5,7 +5,7 @@ import { eligibleSkills, parseProposal, readSkills, skillGuide, skillNotice, ski
 import { bundled, checkRelease } from './codex-release.mjs'
 import { cadTool, executeCad, readReference } from './cad-tool.mjs'
 import { restoreVersion, saveVersion, versionId } from './versions.mjs'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { homedir } from 'node:os'
@@ -29,6 +29,10 @@ Use CAD measurements for exact dimensions and internal geometry. If views are un
 Use photos as visual references. Never infer exact dimensions from a photo alone.
 If the request is a question, answer it without editing. Ask for missing critical dimensions when needed.
 ${skillGuide}`
+
+// Codex keeps a thread's original developer instructions when it resumes it.
+// Threads started before the current skill guide receive it once in a turn.
+const guideVersion = createHash('sha256').update(skillGuide).digest('hex').slice(0, 12)
 
 // A preference follows the family across releases, including 6.9 -> 6.10.
 // Preserve the provider's ordering and keep distinct, unversioned IDs intact.
@@ -98,8 +102,8 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
       const keepFirst = chat.job && chat.messages[0].requestId === chat.job.id
       expired.push(...chat.messages.splice(keepFirst ? 1 : 0, 1))
     }
-    const { threadId, title, messages, seenRevision, job, restored, skillsSeen, proposals } = chat
-    const body = JSON.stringify({ threadId, title, messages, seenRevision, job, restored, skillsSeen, proposals })
+    const { threadId, title, messages, seenRevision, job, restored, skillsSeen, proposals, guide } = chat
+    const body = JSON.stringify({ threadId, title, messages, seenRevision, job, restored, skillsSeen, proposals, guide })
     const commit = writes.then(async () => {
       await mkdir(directory, { recursive: true, mode: 0o700 })
       await writeFile(file + '.tmp', body, { mode: 0o600 })
@@ -299,6 +303,8 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
     }
     if (method === 'turn/completed') {
       chat.controller.abort()
+      // A turn can finish before the turn/start reply is handled. Its input still reached Codex.
+      chat.guide = guideVersion
       if (params.turn.status === 'failed') {
         chat.job.error = chat.error = params.turn.error?.message || 'Codex could not finish.'
       } else chat.job = null
@@ -406,6 +412,7 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
           ? await rpc('thread/resume', { ...options, threadId: chat.threadId })
           : await rpc('thread/start', { ...options, environments: [], dynamicTools: [cadTool] })
         if (signal.aborted) return
+        if (!chat.threadId) chat.guide = guideVersion
         chat.threadId = thread.id
         chat.loaded = true
       }
@@ -418,7 +425,8 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
         ? 'This is a new project. First call cad_python with exactly name_project("Name") as the entire code string, using a short descriptive name of 2-5 words for what the user wants. Use the same name as the CADModel name.\n' : ''
       const seen = chat.skillsSeen
       const notice = skillNotice(chat.skills ?? [], seen, !chat.previousThread)
-      const input = [{ type: 'text', text: 'Model ID: ' + chat.model + '\n' + context + rollback + '\n' + notice.text + naming + '\nUser request: ' + (text || 'Inspect the attached reference photos and ask what I want to do before editing.') }]
+      const guide = chat.guide === guideVersion ? '' : 'Updated workbench instructions for saved skills:\n' + skillGuide + '\n'
+      const input = [{ type: 'text', text: 'Model ID: ' + chat.model + '\n' + context + rollback + '\n' + guide + notice.text + naming + '\nUser request: ' + (text || 'Inspect the attached reference photos and ask what I want to do before editing.') }]
       const snapshot = await readViews(workspace, chat.model, chat.seenRevision)
       if (snapshot) input.push(...viewInput(snapshot))
       for (const url of photos) input.push({ type: 'image', url })
@@ -437,6 +445,7 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
       chat.restored = undefined
       // Only a started turn delivers the notice. A read_skills() call may already have updated this.
       if (chat.skillsSeen === seen) chat.skillsSeen = notice.seen
+      chat.guide = guideVersion
       if (snapshot) chat.seenRevision = snapshot.revision
       save(chat)
     } catch (error) {
@@ -577,7 +586,7 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
           chat.threadId = null
           chat.restored = undefined
           chat.seenRevision = null
-          chat.skillsSeen = undefined
+          chat.skillsSeen = chat.guide = undefined
           chat.proposals = []
           chat.loaded = false
           await removePhotos(directory, chat.messages)
