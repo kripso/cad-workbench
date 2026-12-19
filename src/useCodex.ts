@@ -8,7 +8,7 @@ type Action = 'saveSkill' | 'deleteSkill' | 'acceptSkill' | 'dismissSkill' | 'st
 type Chat = {
   model: string
   title?: string
-  codexModels: { id: string; name: string; family: string; isDefault: boolean }[]
+  codexModels: { id: string; name: string; family: string; isDefault: boolean; efforts?: string[]; defaultEffort?: string | null }[]
   account: { email: string } | null
   login?: { code: string; url: string }
   authError?: string
@@ -41,6 +41,19 @@ export function useCodex(model: string, libraryOpen: boolean) {
     setPreferred(family)
     try { localStorage.setItem('form-cad-codex-family', family) } catch { /* Session-only when storage is disabled. */ }
   }
+  // Thinking levels differ by model, so remember one per model family.
+  const [efforts, setEfforts] = useState<Record<string, string>>(() => {
+    try { return JSON.parse(localStorage.getItem('form-cad-codex-effort') || '{}') } catch { return {} }
+  })
+  const chosenEffort = selectedModel && efforts[selectedModel.family]
+  const selectedEffort = chosenEffort && selectedModel.efforts?.includes(chosenEffort) ? chosenEffort : ''
+  function chooseEffort(effort: string) {
+    if (!selectedModel) return
+    const next = { ...efforts, [selectedModel.family]: effort }
+    if (!effort) delete next[selectedModel.family]
+    setEfforts(next)
+    try { localStorage.setItem('form-cad-codex-effort', JSON.stringify(next)) } catch { /* Session-only when storage is disabled. */ }
+  }
   const serial = useRef(new Map<string, number>())
   const busy = useRef(new Set<string>())
   const chat = result
@@ -55,7 +68,8 @@ export function useCodex(model: string, libraryOpen: boolean) {
     const id = (serial.current.get(model) ?? 0) + 1
     serial.current.set(model, id)
     const submission = action === 'send' && fields && 'text' in fields
-      ? pending ?? { ...fields, model, codexFamily: selectedFamily || undefined,
+      // A chosen level belongs to one family, so pin that family even in Automatic mode.
+      ? pending ?? { ...fields, model, codexFamily: selectedFamily || (selectedEffort && selectedModel?.family) || undefined, codexEffort: selectedEffort || undefined,
           requestId: Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, '0')).join('') }
       : undefined
     const backup = submission && !pending ? keep(submission).then(() => true, () => false) : undefined
@@ -142,5 +156,5 @@ export function useCodex(model: string, libraryOpen: boolean) {
       window.removeEventListener('pageshow', poll)
     }
   }, [model, interval, libraryOpen])
-  return { chat, pending, discard, waiting, error, offline, act, models, selectedModel, selectedFamily, chooseModel }
+  return { chat, pending, discard, waiting, error, offline, act, models, selectedModel, selectedFamily, chooseModel, selectedEffort, chooseEffort }
 }

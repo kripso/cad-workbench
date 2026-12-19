@@ -1,10 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
-import { ImagePlus, BookOpen, MessageCircle, ArrowUp, ArrowUpRight, Box, Check, ChevronDown, ChevronLeft, ChevronsLeftRight, CircleUserRound, Copy, ExternalLink, Layers, LoaderCircle, PanelRightClose, ScanLine, Square, SquarePen, WifiOff, X } from 'lucide-react'
+import { ImagePlus, BookOpen, Brain, MessageCircle, ArrowUp, ArrowUpRight, Box, Check, ChevronDown, ChevronLeft, ChevronsLeftRight, CircleUserRound, Copy, ExternalLink, Layers, LoaderCircle, PanelRightClose, ScanLine, Square, SquarePen, WifiOff, X } from 'lucide-react'
 import { SkillsPanel } from './SkillsPanel'
 import { chatPhoto } from './chatPhoto'
 import type { useCodex } from './useCodex'
 
 type Connection = ReturnType<typeof useCodex>
+
+const effortNames: Record<string, string> = { none: 'No thinking', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high' }
+const effortName = (effort: string) => effortNames[effort] ?? effort.charAt(0).toUpperCase() + effort.slice(1)
+// The composer is narrow on phones, so its button uses compact names.
+const effortButton = (effort: string) => ({ none: 'Off', minimal: 'Min', xhigh: 'X-High' } as Record<string, string>)[effort] ?? effortName(effort)
 
 export function Account({ connection }: { connection: Connection }) {
   const { chat, waiting, error, offline, act } = connection
@@ -75,7 +80,7 @@ function DesignMark() {
 }
 
 export function CodexPanel({ connection, modelName, skillsOpen, setSkillsOpen, close, signIn, photos, setPhotos, draft, setDraft, submit, selection, clear, creating, pendingPins, ready }: Props) {
-  const { chat, pending, discard, waiting, error, offline, act, models, selectedModel, selectedFamily, chooseModel } = connection
+  const { chat, pending, discard, waiting, error, offline, act, models, selectedModel, selectedFamily, chooseModel, selectedEffort, chooseEffort } = connection
   const [processing, setProcessing] = useState(false)
   const [photoError, setPhotoError] = useState('')
   const [preview, setPreview] = useState('')
@@ -252,6 +257,14 @@ export function CodexPanel({ connection, modelName, skillsOpen, setSkillsOpen, c
               onChange={event => chooseModel(event.target.value)}>
               <option value="">Automatic · latest default</option>
               {models.map(item => <option key={item.id} value={item.family}>{item.name}</option>)}
+            </select>
+          </label>}
+          {chat?.account && !!selectedModel?.efforts?.length && <label className="model-picker thinking-picker" title="Thinking">
+            <Brain size={15}/><span>{selectedEffort || selectedModel.defaultEffort ? effortButton(selectedEffort || selectedModel.defaultEffort!) : 'Default'}</span><ChevronDown size={14}/>
+            <select aria-label="Thinking" value={selectedEffort} disabled={waiting || !!chat.progress}
+              onChange={event => chooseEffort(event.target.value)}>
+              <option value="">{selectedModel.defaultEffort ? `Default · ${effortName(selectedModel.defaultEffort)}` : 'Default'}</option>
+              {selectedModel.efforts.filter(item => item !== selectedModel.defaultEffort || item === selectedEffort).map(item => <option key={item} value={item}>{effortName(item)}</option>)}
             </select>
           </label>}
           {signedOut && <button type="button" className="sign-in" onClick={signIn}><CircleUserRound size={17}/>{chat.login ? 'Finish sign-in' : 'Sign in with ChatGPT'}</button>}

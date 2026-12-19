@@ -56,7 +56,7 @@ for await (const line of createInterface({input:process.stdin})) {
       if (params.includeHidden !== false) process.exit(1)
       reply(params.cursor === 'next'
         ? { data: [{model:'alternate', displayName:'Alternate'}, {model:'internal', hidden:true}] }
-        : { data: [{model:'standard', displayName:'Standard ' + (++catalogReads), isDefault:true}], nextCursor:'next' })
+        : { data: [{model:'standard', displayName:'Standard ' + (++catalogReads), isDefault:true, defaultReasoningEffort:'medium', supportedReasoningEfforts:[{reasoningEffort:'low',description:'Fast'},{reasoningEffort:'medium',description:'Balanced'},{reasoningEffort:'xhigh',description:'Deep'}]}], nextCursor:'next' })
       break
     case 'account/read': reply({account:{type:'chatgpt',email:'test@example.invalid'}}); break
     case 'thread/start':
@@ -128,7 +128,7 @@ for await (const line of createInterface({input:process.stdin})) {
       }
       if (params.input[0].text.endsWith('change model')) {
         reply({turn:{id:'xyz'}})
-        signal('item/completed',{threadId:params.threadId,item:{type:'agentMessage',text:params.model}})
+        signal('item/completed',{threadId:params.threadId,item:{type:'agentMessage',text:params.model + (params.effort ? ' ' + params.effort : '')}})
         signal('turn/completed',{threadId:params.threadId,turn:{status:'completed',id:'xyz'}})
         break
       }
@@ -188,15 +188,20 @@ test('chooses a visible Codex model on each turn of the same design', async t =>
     await rm(home, { recursive: true, force: true })
   })
   const status = () => server.action({ action: 'status', model: 'drawer' })
-  const send = codexModel => server.action({ action: 'send', model: 'drawer', codexModel, text: 'change model', context: 'drawer' })
-  assert.deepEqual((await status()).codexModels.map(m => m.id), ['standard', 'alternate'])
+  const send = (codexModel, codexEffort) => server.action({ action: 'send', model: 'drawer', codexModel, codexEffort, text: 'change model', context: 'drawer' })
+  const { codexModels } = await status()
+  assert.deepEqual(codexModels.map(m => m.id), ['standard', 'alternate'])
+  assert.deepEqual(codexModels.map(({ efforts, defaultEffort }) => ({ efforts, defaultEffort })),
+    [{ efforts: ['low', 'medium', 'xhigh'], defaultEffort: 'medium' }, { efforts: [], defaultEffort: null }])
   await assert.rejects(send('internal'), /unavailable/)
   await assert.rejects(send('unknown'), /unavailable/)
-  for (const id of ['alternate', 'standard']) {
-    await send(id)
+  // Each turn names its level; an unknown level or a model without levels uses the default.
+  for (const [id, effort] of [['alternate', 'xhigh'], ['standard', 'xhigh'], ['standard', undefined], ['standard', 'ultra']]) {
+    await send(id, effort)
     for (let i = 0; i < 50 && (await status()).progress; i++) await new Promise(resolve => setTimeout(resolve, 10))
   }
-  assert.deepEqual((await status()).messages.filter(m => m.role === 'assistant').map(m => m.text), ['alternate', 'standard'])
+  assert.deepEqual((await status()).messages.filter(m => m.role === 'assistant').map(m => m.text),
+    ['alternate', 'standard xhigh', 'standard medium', 'standard medium'])
 })
 
 test('keeps only the latest visible generation per family and follows its default', () => {

@@ -26,6 +26,10 @@ The picker under the message field shows the newest visible release of each GPT
 family from the signed-in account. **Automatic** follows the family marked
 as default by Codex. Choosing a family saves that choice on this device.
 The next message uses its latest release and preserves the conversation.
+Beside it, the thinking picker lists the reasoning levels that model offers.
+**Default** uses the model's own default. A level you choose is saved on this
+device for that model family and applies from the next message; a level the
+model no longer offers falls back to its default.
 The model catalog and Codex client share one daily check. It runs on the
 first idle status request after 24 hours. Live CAD previews stay independent.
 The title at the top switches CAD designs.

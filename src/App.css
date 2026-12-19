@@ -380,6 +380,7 @@ svg { flex-shrink: 0; stroke-width: 1.8; }
 .photo-dialog .icon-btn { position: absolute; top: 8px; right: 8px; background: #0009; }
 .composer-tools .model-picker { min-width: 0; }
 .composer-tools .model-picker span { min-width: 0; }
+.composer-tools .thinking-picker { flex: none; gap: 4px; padding: 0 6px; }
 .chat-footer { max-height: 55dvh; overflow-y: auto; }
 
 .part-row { display: flex; align-items: stretch; }
