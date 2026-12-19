@@ -250,7 +250,9 @@ function App() {
       // 16 screen points. Size the field before focus so WebKit needn't zoom.
       const editing = document.activeElement?.matches('textarea, input, [contenteditable=true]')
       if (!editing) {
-        const screenWidth = window.screen.width || window.innerWidth
+        // iOS reports the portrait screen size in landscape too. Compare like with like.
+        const { width = 0, height = 0 } = window.screen
+        const screenWidth = (window.innerWidth > window.innerHeight ? Math.max(width, height) : Math.min(width, height)) || window.innerWidth
         const ratio = Math.max(1, window.innerWidth / screenWidth, 1 / (viewport.scale || 1))
         root.style.setProperty('--typing-size', Math.ceil(17 * Math.min(2, ratio)) + 'px')
       }
