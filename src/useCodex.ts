@@ -7,6 +7,7 @@ type Fields = Submission | { skill: Skill } | { proposal: string } | { requestId
 type Action = 'saveSkill' | 'deleteSkill' | 'acceptSkill' | 'dismissSkill' | 'status' | 'send' | 'retry' | 'login' | 'logout' | 'cancelLogin' | 'stop' | 'clear'
 type Chat = {
   model: string
+  title?: string
   codexModels: { id: string; name: string; family: string; isDefault: boolean }[]
   account: { email: string } | null
   login?: { code: string; url: string }

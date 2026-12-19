@@ -159,6 +159,15 @@ function App() {
   const creating = !!projectTitle && !catalogPreview && !currentManifest
   const pendingDraft = creating && catalog !== null
   const connection = useCodex(selectedModelId || 'workspace', sheet === 'library')
+  // Codex names a new draft during its first reply. Keep that name with the local draft.
+  const generatedTitle = creating && !customName && connection.chat?.model === selectedModelId ? connection.chat?.title : undefined
+  if (selectedModelId && generatedTitle && newProjects[selectedModelId] !== generatedTitle) {
+    setNewProjects(current => ({ ...current, [selectedModelId]: generatedTitle }))
+  }
+  useEffect(() => {
+    if (!selectedModelId || !generatedTitle) return
+    try { localStorage.setItem(draftPrefix + selectedModelId, generatedTitle) } catch { /* Keep it in memory. */ }
+  }, [selectedModelId, generatedTitle])
   useEffect(() => {
     if (sheet && !dialog.current?.open) dialog.current?.showModal()
     if (!sheet) dialog.current?.close()
@@ -672,9 +681,6 @@ function App() {
     }
     const sent = await connection.act('send', { text: agentRequest, context, selection: labels, photos })
     if (sent && selectedModelId) {
-      if (creating && !customName && projectTitle?.startsWith('New model ') && agentRequest.trim()) {
-        rememberDraft(selectedModelId, agentRequest.trim().split('\n')[0].slice(0, 60))
-      }
       if (version === selectionVersion.current) {
         selectViewport(null, null)
         if (pinnedDimensions.length) saveDimensions([])
