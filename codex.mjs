@@ -47,11 +47,13 @@ export function latestModels(items) {
     const minor = Number(version?.[2] || 0)
     const current = families.get(family)
     if (!current || major > current.major || (major === current.major && minor > current.minor)) {
+      const efforts = (item.supportedReasoningEfforts ?? []).map(option => option?.reasoningEffort).filter(effort => typeof effort === 'string' && effort)
       families.set(family, { id, name: item.displayName || id, family, major, minor,
-        isDefault: Boolean(current?.isDefault || item.isDefault) })
+        isDefault: Boolean(current?.isDefault || item.isDefault), efforts,
+        defaultEffort: efforts.includes(item.defaultReasoningEffort) ? item.defaultReasoningEffort : null })
     } else if (item.isDefault) current.isDefault = true
   }
-  return Array.from(families.values(), ({ id, name, family, isDefault }) => ({ id, name, family, isDefault }))
+  return Array.from(families.values(), ({ id, name, family, isDefault, efforts, defaultEffort }) => ({ id, name, family, isDefault, efforts, defaultEffort }))
 }
 
 // One private workspace, one signed-in Codex account. Only expose CAD actions
@@ -394,7 +396,7 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
   }
 
   async function run(chat, job, signal) {
-    const { context, codexModel } = job
+    const { context, codexModel, effort } = job
     try {
       const message = chat.messages.find(item => item.requestId === job.id)
       const { text } = message
@@ -439,7 +441,8 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
       await saveVersion(workspace, chat.model).catch(() => console.warn('Could not save a version of', chat.model))
       if (signal.aborted) return
       chat.progress = 'Thinking'
-      const { turn } = await rpc('turn/start', { threadId: chat.threadId, model: codexModel, environments: [], input })
+      // An effort applies to later turns too, so every turn names its own.
+      const { turn } = await rpc('turn/start', { threadId: chat.threadId, model: codexModel, environments: [], input, ...(effort && { effort }) })
       if (signal.aborted) return
       chat.turnId = turn.id
       chat.restored = undefined
@@ -499,7 +502,7 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
     } finally { changing.delete(chat) }
   }
 
-  async function action({ action, model, requestId, includeDrafts, text, context, codexModel, codexFamily, skill, proposal, photos = [], selection = [] }) {
+  async function action({ action, model, requestId, includeDrafts, text, context, codexModel, codexFamily, codexEffort, skill, proposal, photos = [], selection = [] }) {
     validateModel(model)
     if (action === 'status') updateWhenIdle()
     if (action === 'send' && requestId === undefined) requestId = randomUUID()
@@ -563,9 +566,11 @@ export function createCodex(workspace, home = homedir(), binary = bundled, runCa
             : codexModel ? models.find(item => item.id === codexModel)
             : models.find(item => item.isDefault) || models[0]
           if (!selected) throw new Error('That Codex model is unavailable. Choose another model.')
+          // A level this model does not offer falls back to its default.
+          const effort = selected.efforts.includes(codexEffort) ? codexEffort : selected.defaultEffort
           const skills = eligibleSkills(await preferences?.read() ?? [], model)
           const message = { role: 'user', text: text.trim(), selection, requestId, photos: await storePhotos(directory, photos) }
-          await accept(chat, { id: requestId, owner: account.email, context, codexModel: selected.id, skills, queued: true }, message)
+          await accept(chat, { id: requestId, owner: account.email, context, codexModel: selected.id, effort, skills, queued: true }, message)
         } else if (action === 'retry' || action === 'recover') {
           const job = chat.job
           if (!job || job.id !== requestId || active.has(chat) || (action === 'recover' && !job.queued)) throw new Error('Request is no longer pending.')

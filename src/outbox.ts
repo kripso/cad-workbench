@@ -1,7 +1,7 @@
 // Retain the exact submission until the server confirms its request ID.
 // Small requests are written synchronously in case iOS suspends the page.
 export type Submission = { text: string; context: string; selection: string[]; photos: string[] }
-export type Pending = Submission & { requestId: string; model: string; codexFamily?: string }
+export type Pending = Submission & { requestId: string; model: string; codexFamily?: string; codexEffort?: string }
 
 const prefix = 'form-cad-outbox:'
 let database: Promise<IDBDatabase> | undefined
